@@ -259,4 +259,4 @@ bash serve_pool.sh bench_rr 100
 
 ---
 
-上一章：[VLLM-25｜实战｜Qwen3.8-27B 部署：混合注意力的显存账](./25-qwen38-27b-deploy.md) · [目录](./README.md)
+上一章：[VLLM-25｜实战｜Qwen3.8-27B 部署：混合注意力的显存账](./25-qwen38-27b-deploy.md) · [目录](./README.md) · 下一章：[VLLM-27｜实战｜Qwen4-35B-A3B 部署：原生 NVFP4 KV 与 n-gram 主机卸载](./27-qwen4-35b-a3b-deploy.md)

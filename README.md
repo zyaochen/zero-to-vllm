@@ -14,8 +14,8 @@
 
 ## 版本基线
 
-- vLLM 主干提交 `0d6f92a`（2026-10-29），发行版 `v0.32.0`（2026-10-18）
-- 官方镜像 `vllm/vllm-openai:v0.32.0`，CUDA 13.0；PyPI wheel 同样是 CUDA 13.0
+- vLLM 主干提交 `6f7845a`（2026-12-11），发行版 `v0.35.0`（2026-12-08）；VLLM-27 的 Qwen4-35B-A3B 需 `v0.36.0` nightly 或 `vllm/vllm-openai:qwen4` 镜像（旧章节 01–26 的源码行号仍钉在 `0d6f92a`，见 `book/README.md` §1.5）
+- 官方镜像 `vllm/vllm-openai:v0.35.0`（Qwen4 用 `vllm/vllm-openai:qwen4`），CUDA 13.0；PyPI wheel 同样是 CUDA 13.0
 - v0.32.0 起要求 Python 3.11 到 3.14
 - CPU 练习只依赖 Python 3.11 及以上和标准库，个别脚本用 numpy
 
@@ -59,8 +59,9 @@
 | `24-qwen3-32b-deploy/` | VLLM-24 Qwen3-32B 部署实战 | 显存账、量化格式与 kernel、TP2 对比、decode 估算、选卡排序、启动与压测脚本 |
 | `25-qwen38-27b-deploy/` | VLLM-25 Qwen3.8-27B 部署实战 | Gated DeltaNet 混合注意力的 GDN 状态账、混合层块大小、六种 checkpoint、MTP 接受率、选卡排序、启动与压测脚本 |
 | `26-embedding-rerank/` | VLLM-26 Embedding 与 Rerank 服务 | 只有 prefill 的服务：池化模型的 chunked prefill / prefix caching 默认值、每步预算、bi-encoder 与 cross-encoder 的在线算力账、Matryoshka 截维、四个模型的起法和压测 |
+| `27-qwen4-35b-a3b-deploy/` | VLLM-27 Qwen4-35B-A3B 部署实战 | 30 GDN + 10 QSA + 20B n-gram 主机卸载 + 原生 NVFP4 主 KV 与 FP8 Indexer 账本、选卡排序、MTP k=3、启动与压测脚本 |
 
-26 章已全部发布，每个目录的 README 里都写了运行环境、用法和期望输出。
+27 章已全部发布，每个目录的 README 里都写了运行环境、用法和期望输出。
 
 ## 安装依赖
 

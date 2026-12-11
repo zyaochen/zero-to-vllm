@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 458" width="1200" height="458">
+<rect x="0" y="0" width="1200" height="458" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">单卡 H100 跑 FP8 还能留 26.82 GiB 给 KV，够 4.5 条 1M 请求</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">估算口径（TP1、seqs=16、MTP k=3、align、NVFP4 KV + FP8 Indexer）下的可用 KV 池（GiB）</text>
+<text x="283.7" y="146.9" font-size="14" fill="#1F2329" text-anchor="end">H100 80G · FP8</text>
+<rect x="297.7" y="128" width="862.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="297.7" y="128" width="212" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="517.7" y="146.5" font-size="13" fill="#245BDB" font-weight="bold">26.82 GiB</text>
+<text x="601.3" y="146.5" font-size="13" fill="#646A73">· 4.5 条 1M</text>
+<text x="283.7" y="188.9" font-size="14" fill="#1F2329" text-anchor="end">RTX PRO 6000 96G · FP8</text>
+<rect x="297.7" y="170" width="862.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="297.7" y="170" width="325.1" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="630.7" y="188.5" font-size="13" fill="#245BDB" font-weight="bold">41.12 GiB</text>
+<text x="714.3" y="188.5" font-size="13" fill="#646A73">· 6.9 条 1M</text>
+<text x="283.7" y="230.9" font-size="14" fill="#1F2329" text-anchor="end">DGX Spark 128G · FP8 (gmu 0.75)</text>
+<rect x="297.7" y="212" width="862.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="297.7" y="212" width="354.7" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="660.4" y="230.5" font-size="13" fill="#D46B08" font-weight="bold">44.87 GiB</text>
+<text x="744" y="230.5" font-size="13" fill="#646A73">· 7.6 条 1M</text>
+<text x="283.7" y="272.9" font-size="14" fill="#1F2329" text-anchor="end">H200 141G · BF16</text>
+<rect x="297.7" y="254" width="862.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="297.7" y="254" width="405.1" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="710.8" y="272.5" font-size="13" fill="#245BDB" font-weight="bold">51.24 GiB</text>
+<text x="794.3" y="272.5" font-size="13" fill="#646A73">· 8.6 条 1M</text>
+<text x="283.7" y="314.9" font-size="14" fill="#1F2329" text-anchor="end">H200 141G · FP8</text>
+<rect x="297.7" y="296" width="862.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="297.7" y="296" width="648.1" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="953.8" y="314.5" font-size="13" fill="#2EA121" font-weight="bold">81.98 GiB</text>
+<text x="1037.4" y="314.5" font-size="13" fill="#646A73">· 13.8 条 1M</text>
+<text x="283.7" y="356.9" font-size="14" fill="#1F2329" text-anchor="end">B200 180G · BF16</text>
+<rect x="297.7" y="338" width="862.3" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="297.7" y="338" width="675.1" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="980.7" y="356.5" font-size="13" fill="#2EA121" font-weight="bold">85.39 GiB</text>
+<text x="1064.3" y="356.5" font-size="13" fill="#646A73">· 14.4 条 1M</text>
+<line x1="344.6" y1="122" x2="344.6" y2="372" stroke="#8F959E" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="344.6" y="390" font-size="12" fill="#646A73" text-anchor="middle">1 条 1M 请求 (5.94 GiB)</text>
+<text x="40" y="434" font-size="12" fill="#646A73" data-role="source">来源：deploy_planner.py --scenario rank（估算）</text>
+</svg>

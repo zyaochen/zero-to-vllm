@@ -1,0 +1,76 @@
+-- 三种 checkpoint 拆解（2026-12-11 HF safetensors header 逐张量核对）
+   格式          总大小GB    GPU权重GB  GPU(GiB)  n-gram GB    recipe最小GB
+   BF16       113.65      72.69     67.69      40.96            88
+   FP8         60.16      39.68     36.95      20.48            48
+   NVFP4       46.86      26.38     24.57      20.48           未收录
+   说明：GPU 权重含视觉塔 0.83 GiB 与独立 MTP（BF16 1.60 / FP8 0.85 GiB）
+   FP8 仅把 MoE 专家、MTP、n-gram 量化到 FP8；embed / lm_head / GDN / QSA / HC / 视觉塔保持 BF16
+
+-- 固定状态账：30 层 GDN + 1 层 PLE short_conv（与上下文长度无关）
+   单层 GDN（TP1 k=0）：conv 48.0 KiB + fp32 ssm 2048.0 KiB = 2096.0 KiB
+   PLE short_conv（layer 1）：8192×9×2 B = 144.0 KiB
+   模式          TP1 k=0    TP1 k=3    TP2 k=3  (MiB/序列)
+   none           61.5      251.4      125.8
+   align         123.0      314.2      157.2
+   说明：recipe 默认开 --enable-prefix-caching（align 模式，2+k 页）与 MTP k=3，TP1 单序列约 314.2 MiB
+
+-- 10 层 QSA 主 KV + Indexer 压缩缓存（TP1，精确公式）
+   nvfp4_kv_cache_full_dim(256) = 144 B/head（vs BF16 512 B = 3.556× 压缩）
+   主KV/Indexer       主KV B/tok  Idx B/tok   合计KiB/tok  262K(GiB)    1M(GiB)
+   bf16/bf16             20480        640      20.625      5.156     20.625
+   fp8/fp8               10240        320      10.312      2.578     10.312
+   nvfp4/fp8              5760        320       5.938      1.484      5.938
+   说明：原生 NVFP4 主 KV + FP8 Indexer 把 1M token 单请求压到 5.938 GiB，仅为全 BF16（20.625 GiB）的 28.8%
+
+-- n-gram PLE 表主机内存账（默认 pinned host RAM + UVA 零拷贝预取）
+   BF16  ：单份 pinned RAM 38.15 GiB（40.96 GB）；DP8 共享（SharedHost）仍为 38.15 GiB，不共享则 305.2 GiB
+   FP8   ：单份 pinned RAM 19.07 GiB（20.48 GB）；DP8 共享（SharedHost）仍为 19.07 GiB，不共享则 152.6 GiB
+   NVFP4 ：单份 pinned RAM 19.07 GiB（20.48 GB）；DP8 共享（SharedHost）仍为 19.07 GiB，不共享则 152.6 GiB
+   特殊档：DGX Spark GB10 为 128 GB 统一内存，recipe 设 --gpu-memory-utilization 0.75 给主机与 OS 留余量
+   极限省 RAM：Qwen4ExpPLEDiskOffloadEmbedding 支持从 safetensors 分片直接按行读取，免主机常驻表
+
+-- 单卡显存分账（估算）：1×H100 80G | FP8 | KV=nvfp4+fp8 | gmu=0.90
+   单卡预算 71.20 GiB = 权重 36.95 + 其他 2.52 + 状态池 4.91（16×314.2 MiB）+ KV池 26.82 GiB
+   主机 n-gram RAM 需求：19.07 GiB（pinned）
+   KV 每 token 6080 B → 估算可放 4,736,176 token（262K 约 18.1 条，1M 约 4.5 条）
+
+-- 上游 vLLM recipe 记录（recipes/models/Qwen/Qwen4-35B-A3B.yaml，2026-12-08 更新）
+   [verified ] B300 / B200 / GB200 (TP1, FP8)     | GPU 权重 39.7 GB + Host 20.5 GB；NVFP4 KV + FP8 Indexer + MTP k=3；GB200 首次 pip 启动需 READY_TIMEOUT=3600（460s 就绪）
+   [verified ] H200 141G (TP1, FP8 / BF16)        | FP8 39.7 GB / BF16 72.7 GB 均可单卡跑满 1M 上下文；加 --disable-flashinfer-autotune 加速启动
+   [verified ] RTX PRO 6000 96G (TP1, FP8)        | SM120 支持 NVFP4 KV + FP8 Indexer，95 GiB 显存放 FP8 37 GiB 后余量宽裕
+   [supported] H100 80G (TP1, FP8)                | 放得下 FP8（vram_min 48 GB），放不下 BF16（vram_min 88 GB）
+   [verified ] DGX Spark GB10 (TP1, FP8)          | 128 GB 统一内存设 --gpu-memory-utilization 0.75；需 nightly 镜像才支持 SM121 NVFP4 QSA，视觉塔需 R595+ 驱动
+   [verified ] AMD MI350X / MI355X (TP1)          | BF16/FP8 加载时路由专家重量化为 MXFP4；--monokernel 在 c=1 解码步降延迟 22%
+   [verified ] Zhenwu M890 (TP1) / 810E (TP2+EP)  | M890 跑 BF16/FP8，810E 跑 BF16 TP2+EP
+
+-- 多卡型配置排序（估算口径：seqs=16, MTP k=3, align, NVFP4 KV + FP8 Indexer）
+   配置                             权重GiB   KV池GiB    估算KV token    1M条数       状态
+   1×rtx5090 FP8 (nvfp4)          36.95   -16.12             0     0.0      放不下
+   1×rtx5090 NVFP4 (nvfp4)        24.57    -3.74             0     0.0      放不下
+   1×l40s FP8 (fp8)               36.95    -4.42             0     0.0      放不下
+   1×h100 BF16 (nvfp4)            67.69    -3.92             0     0.0      放不下
+   1×h100 FP8 (nvfp4)             36.95    26.82     4,736,176     4.5   可起(1M)
+   1×rtxpro6000 FP8 (nvfp4)       36.95    41.12     7,261,765     6.9   可起(1M)
+   1×rtxpro6000 BF16 (nvfp4)      67.69    10.38     1,832,571     1.7   可起(1M)
+   1×dgxspark FP8 (nvfp4)         36.95    44.87     7,924,024     7.6   可起(1M)
+   1×h200 FP8 (nvfp4)             36.95    81.98    14,477,734    13.8   可起(1M)
+   1×h200 BF16 (nvfp4)            67.69    51.24     9,048,540     8.6   可起(1M)
+   1×b200 BF16 (nvfp4)            67.69    85.39    15,080,391    14.4   可起(1M)
+   1×b300 FP8 (nvfp4)             36.95   196.82    34,758,739    33.1   可起(1M)
+
+-- 自带 MTP（k=3, index_share_for_mtp_iteration=true）
+   独立 MTP 权重：BF16 1.60 GiB / FP8 0.85 GiB（共享主干 embed/lm_head，无需额外下载）
+   align 模式下状态槽开销：k=0 占 123.0 MiB/seq → k=3 占 314.2 MiB/seq（增幅 +191.2 MiB/seq）
+   index_share_for_mtp_iteration=true（nvidia/mtp.py:227）：草稿迭代复用 QSA top-k 索引，避免每草稿步重跑 indexer
+   接受率核对：采 /metrics 前后快照 Δspec_decode_num_accepted_tokens_total / Δspec_decode_num_draft_tokens_total
+
+-- 单流 decode 带宽理论上限（估算：仅按每步读取激活参数权重，未计 kernel/all-reduce 外开销）
+   卡型                           带宽TB/s    FP8(~4.5GB读)    BF16(~6.1GB读)
+   DGX Spark GB10 128G(UMA)      0.273           61 tok/s            45 tok/s
+   RTX 5090 32G                  1.792          398 tok/s           294 tok/s
+   RTX PRO 6000 96G              1.792          398 tok/s           294 tok/s
+   H100 80G                      3.350          744 tok/s           549 tok/s
+   H200 141G                     4.800         1067 tok/s           787 tok/s
+   B200 180G                     8.000         1778 tok/s          1311 tok/s
+   说明：实际 batch 1 速度受小 GEMM 发射、GDN 递推、MTP 接受率与主机 UVA n-gram 取行影响，通常为理论上限的 30%–65%
+
