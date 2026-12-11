@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 455" width="1200" height="455">
+<rect x="0" y="0" width="1200" height="455" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">三套引擎各有所长：vLLM 省 KV，SGLang 拼吞吐，llama.cpp 省内存</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">2026-12-11 主干实现与官方配方对比；按场景选引擎，不按名气</text>
+<rect x="40" y="128" width="357.3" height="263" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="52" y="127" width="333.3" height="3" rx="1.5" fill="#BBBFC4" data-role="colorline"/>
+<rect x="252.7" y="148" width="124.6" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="315" y="164.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">长上下文 1M 首选</text>
+<circle cx="71" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="71" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">①</text>
+<text x="90" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">vLLM</text>
+<text x="90" y="191.6" font-size="13" fill="#646A73">0.36 nightly / qwen4</text>
+<line x1="60" y1="213" x2="377.3" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="247" font-size="14" fill="#646A73">主 KV</text>
+<rect x="198" y="232" width="179.3" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="369.3" y="247" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">NVFP4 (5.625 KiB)</text>
+<line x1="60" y1="261" x2="377.3" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="285" font-size="14" fill="#646A73">Indexer</text>
+<text x="377.3" y="285" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">FP8 (320 B/tok)</text>
+<line x1="60" y1="299" x2="377.3" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="323" font-size="14" fill="#646A73">n-gram</text>
+<text x="377.3" y="323" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">pinned Host RAM</text>
+<line x1="60" y1="337" x2="377.3" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="60" y="361" font-size="14" fill="#646A73">投机</text>
+<text x="377.3" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">MTP k=3 + IndexShare</text>
+<rect x="421.3" y="128" width="357.3" height="263" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="622.2" y="148" width="136.5" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="690.4" y="164.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">消费卡与高并发吞吐</text>
+<circle cx="452.3" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="452.3" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">②</text>
+<text x="471.3" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">SGLang</text>
+<text x="471.3" y="191.6" font-size="13" fill="#646A73">v1.0.0+ / qwen4</text>
+<line x1="441.3" y1="213" x2="758.7" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="247" font-size="14" fill="#646A73">主 KV</text>
+<text x="758.7" y="247" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">BF16 (20 KiB)</text>
+<line x1="441.3" y1="261" x2="758.7" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="285" font-size="14" fill="#646A73">Indexer</text>
+<text x="758.7" y="285" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">FP8, page=64</text>
+<line x1="441.3" y1="299" x2="758.7" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="323" font-size="14" fill="#646A73">n-gram</text>
+<text x="758.7" y="323" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">BF16 卸 / FP8 可控</text>
+<line x1="441.3" y1="337" x2="758.7" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="441.3" y="361" font-size="14" fill="#646A73">投机</text>
+<rect x="604.8" y="346" width="153.9" height="24" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1" data-role="value-chip"/>
+<text x="750.7" y="361" font-size="14" fill="#245BDB" font-weight="bold" text-anchor="end">MTP / DFlash2</text>
+<rect x="802.7" y="128" width="357.3" height="263" rx="12" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="1041.7" y="148" width="98.3" height="24" rx="12" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1" data-role="pill"/>
+<text x="1090.8" y="164.2" font-size="12" fill="#646A73" text-anchor="middle" data-role="pill">本地轻量部署</text>
+<circle cx="833.7" cy="157" r="11" fill="#FFFFFF" stroke="#BBBFC4" stroke-width="2" data-role="card-id"/>
+<text x="833.7" y="162" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">③</text>
+<text x="852.7" y="168.5" font-size="20" fill="#646A73" font-weight="bold" data-role="card-title">llama.cpp</text>
+<text x="852.7" y="191.6" font-size="13" fill="#646A73">b12969+ / v1.1.1+</text>
+<line x1="822.7" y1="213" x2="1140" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="247" font-size="14" fill="#646A73">主 KV</text>
+<text x="1140" y="247" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">F16 / Q8_0</text>
+<line x1="822.7" y1="261" x2="1140" y2="261" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="285" font-size="14" fill="#646A73">Indexer</text>
+<rect x="1007" y="270" width="133" height="24" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="285" font-size="14" fill="#D46B08" font-weight="bold" text-anchor="end">双倍宽 (5 KiB)</text>
+<line x1="822.7" y1="299" x2="1140" y2="299" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="323" font-size="14" fill="#646A73">n-gram</text>
+<rect x="990.8" y="308" width="149.2" height="24" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1" data-role="value-chip"/>
+<text x="1132" y="323" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="end">auto 磁盘懒加载</text>
+<line x1="822.7" y1="337" x2="1140" y2="337" stroke="#EFF0F1" stroke-width="1"/>
+<text x="822.7" y="361" font-size="14" fill="#646A73">投机</text>
+<text x="1140" y="361" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="end">MTP (DFlash2 未合)</text>
+<text x="40" y="431" font-size="12" fill="#646A73" data-role="source">来源：vLLM 6f7845a / SGLang 13e05b5 / llama.cpp 5303dd9</text>
+</svg>

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580">
+<rect x="0" y="0" width="1200" height="580" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">40 层里只有 10 层存 KV，20B n-gram 表默认卸到主机内存</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">Qwen4-35B-A3B 的四类存储去向：显存权重、按序列固定状态、按 token 稀疏 KV 与主机 RAM</text>
+<rect x="40" y="128" width="1120" height="88" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="168.8" font-size="18" fill="#D46B08" font-weight="bold">主机 RAM</text>
+<text x="60" y="190.2" font-size="12" fill="#646A73">UVA 预取</text>
+<rect x="220.6" y="144" width="455.7" height="56" rx="8" fill="#FFF1E0" stroke="#FF8800" stroke-width="2" data-role="layer-chip"/>
+<text x="448.4" y="167" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">PLE n-gram 嵌入表</text>
+<text x="448.4" y="187" font-size="12" fill="#646A73" text-anchor="middle">20.48B 参数 · BF16 40.96 GB / FP8 20.48 GB</text>
+<rect x="688.3" y="144" width="455.7" height="56" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="916.1" y="167" font-size="14" fill="#1F2329" text-anchor="middle">仅注入第 2 层</text>
+<text x="916.1" y="187" font-size="12" fill="#646A73" text-anchor="middle">bigram + trigram · 16 heads</text>
+<rect x="40" y="228" width="1120" height="88" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="268.8" font-size="18" fill="#245BDB" font-weight="bold">30 层 GDN</text>
+<text x="60" y="290.2" font-size="12" fill="#646A73">线性注意力</text>
+<rect x="220.6" y="244" width="455.7" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="448.4" y="267" font-size="14" fill="#1F2329" text-anchor="middle">无 token KV</text>
+<text x="448.4" y="287" font-size="12" fill="#646A73" text-anchor="middle">每序列固定状态 61.5 MiB (none)</text>
+<rect x="688.3" y="244" width="455.7" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="916.1" y="267" font-size="14" fill="#1F2329" text-anchor="middle">align + MTP k=3</text>
+<text x="916.1" y="287" font-size="12" fill="#646A73" text-anchor="middle">5 页状态 314.2 MiB/序列</text>
+<rect x="40" y="328" width="1120" height="88" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="368.8" font-size="18" fill="#2EA121" font-weight="bold">10 层 QSA</text>
+<text x="60" y="390.2" font-size="12" fill="#646A73">稀疏全注意力</text>
+<rect x="220.6" y="344" width="455.7" height="56" rx="8" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="layer-chip"/>
+<text x="448.4" y="367" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">NVFP4 主 KV</text>
+<text x="448.4" y="387" font-size="12" fill="#646A73" text-anchor="middle">144 B/head · 5,760 B/tok (3.556x)</text>
+<rect x="688.3" y="344" width="455.7" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="916.1" y="367" font-size="14" fill="#1F2329" text-anchor="middle">FP8 Indexer</text>
+<text x="916.1" y="387" font-size="12" fill="#646A73" text-anchor="middle">4:1 压缩 · 320 B/tok · budget 2048</text>
+<rect x="40" y="428" width="1120" height="88" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="468.8" font-size="18" fill="#646A73" font-weight="bold">MoE + MTP</text>
+<text x="60" y="490.2" font-size="12" fill="#646A73">GPU 常驻权重</text>
+<rect x="220.6" y="444" width="299.8" height="56" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="370.5" y="467" font-size="14" fill="#1F2329" text-anchor="middle">256 专家 (8+1)</text>
+<text x="370.5" y="487" font-size="12" fill="#646A73" text-anchor="middle">35B 总参 / 3B 激活 · FP8 32.22 GB</text>
+<rect x="532.4" y="444" width="299.8" height="56" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="682.3" y="467" font-size="14" fill="#1F2329" text-anchor="middle">内置 1 层 MTP</text>
+<text x="682.3" y="487" font-size="12" fill="#646A73" text-anchor="middle">FP8 0.91 GB · 共享 embed/lm_head</text>
+<rect x="844.2" y="444" width="299.8" height="56" rx="8" fill="#FFFFFF" stroke="#C9CDD4" stroke-width="1" data-role="layer-chip"/>
+<text x="994.1" y="467" font-size="14" fill="#1F2329" text-anchor="middle">27 层视觉塔</text>
+<text x="994.1" y="487" font-size="12" fill="#646A73" text-anchor="middle">0.89 GB · 可 --language-model-only 跳过</text>
+<text x="40" y="556" font-size="12" fill="#646A73" data-role="source">来源：Qwen/Qwen4-35B-A3B config.json (c93e56b887) 与 vLLM 6f7845a</text>
+</svg>

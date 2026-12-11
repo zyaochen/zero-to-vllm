@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">原生 NVFP4 KV 加 FP8 Indexer 把 1M 单请求压到 5.94 GiB</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">10 层 QSA 单条 1,048,576 token 请求的 KV 与 Indexer 缓存合计（GiB，TP1）</text>
+<text x="239" y="193.3" font-size="14" fill="#1F2329" text-anchor="end">BF16 主 KV + BF16 Indexer</text>
+<rect x="253" y="174.4" width="907" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="253" y="174.4" width="676.6" height="28" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="937.6" y="192.9" font-size="13" fill="#646A73">20.63 GiB</text>
+<text x="239" y="235.3" font-size="14" fill="#1F2329" text-anchor="end">FP8 主 KV + FP8 Indexer</text>
+<rect x="253" y="216.4" width="907" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="253" y="216.4" width="338.1" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="599.1" y="234.9" font-size="13" fill="#D46B08" font-weight="bold">10.31 GiB</text>
+<text x="239" y="277.3" font-size="14" fill="#1F2329" text-anchor="end">NVFP4 主 KV + FP8 Indexer</text>
+<rect x="253" y="258.4" width="907" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="253" y="258.4" width="194.8" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="455.8" y="276.9" font-size="13" fill="#2EA121" font-weight="bold">5.94 GiB</text>
+<text x="529.5" y="276.9" font-size="13" fill="#646A73">· 仅 BF16 的 28.8%</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：vLLM torch_utils.py:566 与 common/qsa_indexer.py:971 公式</text>
+</svg>

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">剥离主机 n-gram 表后，FP8 的 GPU 常驻权重只有 39.68 GB</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">三种 checkpoint 的 GPU 常驻权重与主机 n-gram 表字节拆解（GB，10^9 B）</text>
+<rect x="237.9" y="139.6" width="12" height="12" rx="3" fill="#3370FF"/>
+<text x="255.9" y="150.6" font-size="13" fill="#646A73">GPU 常驻权重</text>
+<rect x="371.4" y="139.6" width="12" height="12" rx="3" fill="#FF8800"/>
+<text x="389.4" y="150.6" font-size="13" fill="#646A73">主机 n-gram 表</text>
+<text x="223.9" y="196.5" font-size="14" fill="#1F2329" text-anchor="end">BF16 官方 (总 113.65 GB)</text>
+<rect x="237.9" y="169.6" width="922.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="237.9" y="169.6" width="829.8" height="20" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="1075.7" y="184.1" font-size="13" fill="#646A73">72.69 GB</text>
+<rect x="237.9" y="193.6" width="922.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="237.9" y="193.6" width="467.6" height="20" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="713.5" y="208.1" font-size="13" fill="#646A73">40.96 GB</text>
+<text x="223.9" y="260.5" font-size="14" fill="#1F2329" text-anchor="end">FP8 官方 (总 60.16 GB)</text>
+<rect x="237.9" y="233.6" width="922.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="237.9" y="233.6" width="453" height="20" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="698.9" y="248.1" font-size="13" fill="#646A73">39.68 GB</text>
+<rect x="237.9" y="257.6" width="922.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="237.9" y="257.6" width="233.8" height="20" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="479.7" y="272.1" font-size="13" fill="#646A73">20.48 GB</text>
+<text x="223.9" y="324.5" font-size="14" fill="#1F2329" text-anchor="end">NVFP4 社区 (总 46.86 GB)</text>
+<rect x="237.9" y="297.6" width="922.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="237.9" y="297.6" width="301.1" height="20" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="547" y="312.1" font-size="13" fill="#646A73">26.38 GB</text>
+<rect x="237.9" y="321.6" width="922.1" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="237.9" y="321.6" width="233.8" height="20" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="479.7" y="336.1" font-size="13" fill="#646A73">20.48 GB</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：HF safetensors header 逐张量统计（2026-12-11）</text>
+</svg>
