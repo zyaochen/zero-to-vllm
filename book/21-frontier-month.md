@@ -609,6 +609,8 @@ vllm serve <model> --speculative-config '{"method":"medusa",...}'   # Speculativ
 
 这个月有好几条线都指向同一个外部来源：DSv4.1-Flash 的专用 decode、MI355X 的 mono decode、DSpark 投机解码、MLA 和稀疏注意力的 KV 布局、Engram 表、DeepGEMM 和 DeepEP。SGLang 那边的 MegaGate、MegaAttention、`--engram-config` 也是一样。下一篇 VLLM-22 换一个切法，不按时间，按来源：DeepSeek 开源的 kernel、通信库、模型结构和部署方案，分别在 vLLM 里改写了哪些代码，又是怎样和 SGLang 走出不同的路线的。
 
+> 💡 **2026-12 新外部信号跟踪（MiniMax-M4 / MSA2 / MFlashKV）**：2026 年 12 月发布的 MiniMax-M4（arXiv:2612.11484）已先行开源 SM100 稀疏注意力内核 `MiniMax-AI/MSA`（MSA2 128:1 共享 KV + 无旋转 Value + 16-token/4 KiB 块 + 2 层前瞻）与 NVMe 直连 KV 引擎 `MiniMax-AI/MFlashKV`，但截至 2026-12-12 模型权重尚未发布，vLLM 与 SGLang 上游主干亦尚无合入的 MiniMax-M4 模型实现[[93]](https://arxiv.org/abs/2612.11484)[[94]](https://github.com/MiniMax-AI/MSA)。权重发布后，4 KiB 裸块 SSD 卸载、2 层前瞻调度与 1D 块 FP4（无 Hadamard）路由专家将是值得跟踪的下一波上游 PR 主线。
+
 # 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
@@ -796,6 +798,10 @@ vllm serve <model> --speculative-config '{"method":"medusa",...}'   # Speculativ
 [91] sgl-project/sglang PR #46893: [Feat] dsv41: Choose where Engram tables live with \`--engram-config\`. GitHub [https://github.com/sgl-project/sglang/pull/46893](https://github.com/sgl-project/sglang/pull/46893)
 
 [92] sgl-project/sglang PR #42457: [Feat] [AMD] mori: Allow MoRI for DeepSeek-V4.1 DSpark PD. GitHub [https://github.com/sgl-project/sglang/pull/42457](https://github.com/sgl-project/sglang/pull/42457)
+
+[93] MiniMax Team. MiniMax-M4: Scaling Model Intelligence Under Compute Constraints. arXiv:2612.11484 (2026-12) [https://arxiv.org/abs/2612.11484](https://arxiv.org/abs/2612.11484)
+
+[94] MiniMax-AI. MSA: MiniMax Sparse Attention & MSA2 Kernels for NVIDIA SM100. GitHub (MIT) [https://github.com/MiniMax-AI/MSA](https://github.com/MiniMax-AI/MSA)
 
 ---
 

@@ -556,6 +556,8 @@ config/cache.py 383、389 → config/vllm.py 1168–1196 → config/kv_transfer.
 
 第 9 章已经碰到了 PD 分离：prefill 实例从共享池取前缀，再把整段 KV 交给 decode 实例。这条 P→D 的传输是另一类连接器，带宽要求、触发时机和失败处理都和卸载不同。下一篇 VLLM-15 讲 PD 分离：为什么要把 prefill 和 decode 拆开，NIXL 怎么在两台机器的 GPU 之间直接搬 KV，push 和 pull 两种模式各自省了什么，以及路由层怎么按 P/D 的负载分配请求。
 
+> 💡 **2026-12 架构前沿对照（MFlashKV + MSA2）**：上述 OffloadingConnector、LMCache 与 HiCache 仍经主机 CPU 线程或存储客户端做分层调度。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）走了一条加速器直驱裸块路径：Linux 内核模块 `mflashkv_target.ko` 接管 NVMe 控制器导出 I/O 队列，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）或昇腾 AIV（UDMA）直接通过 `submit_batches` / `finish_batches` 读写 4 KiB 块，无常驻轮询核与逐 I/O CPU 介入；配合 MSA2 128:1 共享 KV（每 token 17.0 KiB、16-token 块恰好 4 KiB 零读放大）与 2 层前瞻窗口，在保持全 HBM 同等 TPOT 的同时每 GB KV 存储成本降约 99.4%[[21]](https://arxiv.org/abs/2612.11484)[[22]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，vLLM 上游尚未合入 MiniMax-M4 / MFlashKV 连接器实现。
+
 # 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
@@ -599,6 +601,10 @@ config/cache.py 383、389 → config/vllm.py 1168–1196 → config/kv_transfer.
 [19] sgl-project. sglang/srt/mem_cache/unified_cache/storage_attachment.py. GitHub (8fabf5e) [https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/storage_attachment.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/unified_cache/storage_attachment.py)
 
 [20] vLLM Docs. Benchmark CLI [https://docs.vllm.ai/en/latest/benchmarking/cli/](https://docs.vllm.ai/en/latest/benchmarking/cli/)
+
+[21] MiniMax Team. MiniMax-M4: Scaling Model Intelligence Under Compute Constraints. arXiv:2612.11484 (2026-12) [https://arxiv.org/abs/2612.11484](https://arxiv.org/abs/2612.11484)
+
+[22] MiniMax-AI. MFlashKV: Accelerator-Driven 4 KiB Block NVMe KV Cache Storage Engine. GitHub (MIT) [https://github.com/MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)
 
 ---
 
