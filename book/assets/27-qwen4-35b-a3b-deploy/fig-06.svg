@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480">
+<rect x="0" y="0" width="1200" height="480" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">Qwen4 推理热路径：四路 HC、异步 PLE 预取与双层 QSA Indexer</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">对照 vLLM 6f7845a 源码（nvidia/model.py、nvidia/qsa.py、common/qsa_indexer.py、nvidia/mtp.py）</text>
+<rect x="40" y="128" width="1120" height="88" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="168.8" font-size="18" fill="#245BDB" font-weight="bold">输入与 PLE</text>
+<text x="60" y="190.2" font-size="12" fill="#646A73">Layer 0-2</text>
+<rect x="277.7" y="144" width="427.1" height="56" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="layer-chip"/>
+<text x="491.3" y="167" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">四路 Hyper-Connections</text>
+<text x="491.3" y="187" font-size="12" fill="#646A73" text-anchor="middle">[T, 2048] 复制扩成 [T, 8192] (hc_count=4)</text>
+<rect x="716.9" y="144" width="427.1" height="56" rx="8" fill="#FFFFFF" stroke="#82A7FC" stroke-width="1" data-role="layer-chip"/>
+<text x="930.4" y="167" font-size="14" fill="#1F2329" text-anchor="middle">Layer 1 异步触发 PLE 预取</text>
+<text x="930.4" y="187" font-size="12" fill="#646A73" text-anchor="middle">_start_layer_ple_prefetch 隐藏 PCIe 延迟</text>
+<rect x="40" y="228" width="1120" height="88" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="268.8" font-size="18" fill="#2EA121" font-weight="bold">30 GDN + 10 QSA</text>
+<text x="60" y="290.2" font-size="12" fill="#646A73">40 层骨干</text>
+<rect x="277.7" y="244" width="427.1" height="56" rx="8" fill="#FFFFFF" stroke="#8EE085" stroke-width="1" data-role="layer-chip"/>
+<text x="491.3" y="267" font-size="14" fill="#1F2329" text-anchor="middle">QKV + Indexer 合并单发 GEMM</text>
+<text x="491.3" y="287" font-size="12" fill="#646A73" text-anchor="middle">Qwen4ExpQSAQKVIndexerLinear 减发射开销</text>
+<rect x="716.9" y="244" width="427.1" height="56" rx="8" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="layer-chip"/>
+<text x="930.4" y="267" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">压缩 Indexer + 环形尾缓冲</text>
+<text x="930.4" y="287" font-size="12" fill="#646A73" text-anchor="middle">4:1 FP8 压缩 + next_pow2(4+k) 原始环</text>
+<rect x="40" y="328" width="1120" height="88" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="layer"/>
+<text x="60" y="368.8" font-size="18" fill="#D46B08" font-weight="bold">尾层与 MTP</text>
+<text x="60" y="390.2" font-size="12" fill="#646A73">k=3 投机</text>
+<rect x="277.7" y="344" width="427.1" height="56" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="491.3" y="367" font-size="14" fill="#1F2329" text-anchor="middle">零拷贝直喂 [T, 8192] 给 MTP</text>
+<text x="491.3" y="387" font-size="12" fill="#646A73" text-anchor="middle">免 Linear(2H,H)+repeat · 保留多流隐状态</text>
+<rect x="716.9" y="344" width="427.1" height="56" rx="8" fill="#FFFFFF" stroke="#FFBA6B" stroke-width="1" data-role="layer-chip"/>
+<text x="930.4" y="367" font-size="14" fill="#1F2329" text-anchor="middle">index_share_for_mtp_iteration</text>
+<text x="930.4" y="387" font-size="12" fill="#646A73" text-anchor="middle">草稿步复用 QSA top-k 索引</text>
+<text x="40" y="456" font-size="12" fill="#646A73" data-role="source">来源：vLLM vllm/models/qwen4_exp/ 源码走读（2026-12-11）</text>
+</svg>
