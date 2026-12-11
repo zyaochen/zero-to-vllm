@@ -391,6 +391,8 @@ MODEL_PROFILE=dense TP=2 bash cluster.sh k8s-yaml
 
 到这里，vLLM 从单个请求到集群部署都走完了。最后一篇 VLLM-20 换一个方向：怎样自己读源码、写插件、跑测试和基准，把改动提成 PR 合进上游。
 
+> 💡 **2026-12 万亿 RL 基础设施前沿对照（Forge V2.0 + AFlow）**：MiniMax-M4 报告 §6.4 展示了 2.74T 多模态模型在 28 专家 RL + MOPD 阶段的几项关键系统设计，可与本章 vLLM Sleep Mode / 权重传输接口对照阅读：推理侧采用 EPD 分离与 **5–10 秒原地 P/D 热切换**、预测式 rollout 调度（较固定配比 +51%、较响应式 +13%）及 Fast MegaEngine 半异步长尾通道（P90 过期度降 37%、P99 降 68%）；多教师切换利用所有专家同源于基础 SFT 权重的特点，采用 **Delta 专家热切换**（增量仅 1%–10%，3T 模型切换 <10 秒）；外层由 **AFlow** 提供零侵入 OpenAI/Anthropic 协议网关接入真实 Agent 工具链[[23]](https://arxiv.org/abs/2612.11484)。
+
 # 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
@@ -438,6 +440,8 @@ MODEL_PROFILE=dense TP=2 bash cluster.sh k8s-yaml
 [21] vllm-project. vllm/entrypoints/rl/online/api_router.py. GitHub (0d6f92a) [https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/rl/online/api_router.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/rl/online/api_router.py)
 
 [22] Zhou et al. APRIL: Active Partial Rollouts in Reinforcement Learning to Tame Long-tail Generation. arXiv 2509.18521 (2025) [https://arxiv.org/abs/2509.18521](https://arxiv.org/abs/2509.18521)
+
+[23] MiniMax Team. MiniMax-M4: Scaling Model Intelligence Under Compute Constraints. arXiv:2612.11484 (2026-12) [https://arxiv.org/abs/2612.11484](https://arxiv.org/abs/2612.11484)
 
 ---
 
