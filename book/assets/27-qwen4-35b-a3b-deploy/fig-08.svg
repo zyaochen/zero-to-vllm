@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="24" fill="#1F2329" font-weight="bold" data-role="title">按 4.5 GB 激活读量估算，DGX Spark 带宽墙仅 61 tok/s，B200 达 1,778 tok/s</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">单流 decode 理论带宽上限（FP8 权重，实际通常受小 GEMM / GDN / UVA 影响落到 30%-65%）</text>
+<text x="291.8" y="159.7" font-size="14" fill="#1F2329" text-anchor="end">DGX Spark GB10 (0.273 TB/s UMA)</text>
+<rect x="305.8" y="140.8" width="854.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="305.8" y="140.8" width="25.3" height="28" rx="4" fill="#FF8800" data-role="bar"/>
+<text x="339.1" y="159.3" font-size="13" fill="#D46B08" font-weight="bold">61 tok/s</text>
+<text x="291.8" y="201.7" font-size="14" fill="#1F2329" text-anchor="end">RTX 5090 / PRO 6000 (1.792 TB/s)</text>
+<rect x="305.8" y="182.8" width="854.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="305.8" y="182.8" width="165" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="478.8" y="201.3" font-size="13" fill="#245BDB" font-weight="bold">398 tok/s</text>
+<text x="291.8" y="243.7" font-size="14" fill="#1F2329" text-anchor="end">H100 80G SXM (3.350 TB/s)</text>
+<rect x="305.8" y="224.8" width="854.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="305.8" y="224.8" width="308.5" height="28" rx="4" fill="#3370FF" data-role="bar"/>
+<text x="622.2" y="243.3" font-size="13" fill="#245BDB" font-weight="bold">744 tok/s</text>
+<text x="291.8" y="285.7" font-size="14" fill="#1F2329" text-anchor="end">H200 141G SXM (4.800 TB/s)</text>
+<rect x="305.8" y="266.8" width="854.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="305.8" y="266.8" width="442.4" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="756.1" y="285.3" font-size="13" fill="#2EA121" font-weight="bold">1,067 tok/s</text>
+<text x="291.8" y="327.7" font-size="14" fill="#1F2329" text-anchor="end">B200 180G SXM (8.000 TB/s)</text>
+<rect x="305.8" y="308.8" width="854.2" height="28" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="305.8" y="308.8" width="737.1" height="28" rx="4" fill="#34C724" data-role="bar"/>
+<text x="1050.9" y="327.3" font-size="13" fill="#2EA121" font-weight="bold">1,778 tok/s</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：27-qwen4-35b-a3b-deploy/deploy_planner.py（results/sim.txt）</text>
+</svg>
