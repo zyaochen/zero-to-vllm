@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 458" width="1200" height="458">
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 458" width="1200" height="458">
 <rect x="0" y="0" width="1200" height="458" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
 <text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">单卡 H100 跑 FP8 还能留 26.82 GiB 给 KV，够 4.5 条 1M 请求</text>
 <text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">估算口径（TP1、seqs=16、MTP k=3、align、NVFP4 KV + FP8 Indexer）下的可用 KV 池（GiB）</text>

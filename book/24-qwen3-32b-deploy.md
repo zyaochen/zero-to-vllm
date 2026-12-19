@@ -6,9 +6,9 @@
 >
 > **代码**：[24-qwen3-32b-deploy](../24-qwen3-32b-deploy)。deploy_planner.py 有九个场景：weights 算四种 checkpoint 的字节，mem 算每卡显存账，kv 算每 token 字节，tp 比较 TP2 和两份单卡，spec 算 EAGLE3 的开销，profile 打印源码按卡型给的默认参数，decode 做带宽估算并和公开实测对比，rank 把十六种配置排在一起，qwen35 算 Qwen3.5-27B 的混合层。serve.sh 是十一个档位的启动命令，bench.sh 是冒烟、recipe 口径、ShareGPT、decode 并发扫描、长上下文和 /metrics。23 个单测把字节数钉在 config.json 和 HF 仓库文件大小上，把校准钉在 #22344 的启动日志上。规划器只用 Python 标准库，不需要 GPU。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## Qwen3-32B 保留为历史实战
+### Qwen3-32B 保留为历史实战
 
 本章 Qwen3-32B 是稠密模型专项，不是通用 MoE 主例。通用 MoE 使用 Qwen3.5-35B-A3B；不能把 32B 标题、checkpoint、量化记录和实测数据改名后继续使用。
 
@@ -26,9 +26,9 @@
 
 和前面各章的关系：VLLM-02 讲 gpu_memory_utilization 和 KV 容量，这里是同一本账落到具体的卡上。VLLM-11 讲 TP，第 3 章回答两张卡怎么切。VLLM-12 讲 FP8、AWQ、NVFP4 和 KV 量化，第 2 章看它们在不同架构上各走哪个 kernel。VLLM-13 讲投机解码，第 5 章给 EAGLE3 定草稿数。VLLM-17 讲负载画像和默认参数，第 6 章是它在 24 GB 卡上的后果。VLLM-08 讲混合 KV 管理，第 8 章的块大小就是从那里来的。VLLM-23 是 MoE 大模型的部署，这一篇换成稠密模型，账的算法相同，瓶颈换到了 KV 池上。
 
-# 第 1 章 显存账：权重、KV 与单卡显存切分
+## 第 1 章 显存账：权重、KV 与单卡显存切分
 
-## 1.1 四种 checkpoint
+### 1.1 四种 checkpoint
 
 Qwen3-32B 是 64 层的稠密 GQA 模型，64 个 Q 头、8 个 KV 头，原生上下文 32768，开 YaRN 到 131072[[1]](https://arxiv.org/abs/2505.09388)[[2]](https://huggingface.co/Qwen/Qwen3-32B)。我们把 HF 上四个常用仓库的 safetensors 加起来[[2]](https://huggingface.co/Qwen/Qwen3-32B)[[9]](https://huggingface.co/Qwen/Qwen3-32B-FP8)[[10]](https://huggingface.co/Qwen/Qwen3-32B-AWQ)[[11]](https://huggingface.co/RedHatAI/Qwen3-32B-NVFP4)：
 
@@ -45,7 +45,7 @@ Qwen3-32B 是 64 层的稠密 GQA 模型，64 个 Q 头、8 个 KV 头，原生�
 
 embed 和 lm_head 各 0.778B 参数，两者不共享，所有量化格式都把它们留在 BF16。这 1.56B 参数占了 2.9 GiB，所以 AWQ 平均每参数 4.72 bit，比名义上的 4 bit 多出两成。recipe 的 vram_minimum_gb[[3]](https://github.com/vllm-project/vllm/blob/0d6f92a/recipes/models/Qwen/Qwen3-32B.yaml) 是 checkpoint 大小乘一个很小的系数，AWQ 和 NVFP4 只多 3–6%，照着这个数买卡，只够放下权重。
 
-## 1.2 每个 token 的 KV
+### 1.2 每个 token 的 KV
 
 ```text
 -- 每 token KV（64 层 × 8 KV 头 × 128 × K/V）
@@ -62,7 +62,7 @@ embed 和 lm_head 各 0.778B 参数，两者不共享，所有量化格式都把
 
 一条 40K 的请求要 10 GiB KV，比 AWQ 权重的一半还多。稠密模型在小卡上的瓶颈就在这里：权重压到 18 GiB 以后，24 GB 卡剩下的显存连一条满长请求都放不下。
 
-## 1.3 一张卡的分账
+### 1.3 一张卡的分账
 
 vLLM 的分账顺序是：可用显存 = gpu_memory_utilization × 整卡显存，先放权重，再扣掉 profiling 测出来的非 torch 内存、激活峰值和 CUDA graph，剩下的全部给 KV 池。gmu 的默认值是 0.92（[config/cache.py 215](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/cache.py#L215)），recipe 第 226 行写的「默认用 90%」是旧口径。启动日志里 [gpu_worker.py 776](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py#L776) 打出 KV 池的 GiB 数，[kv_cache_utils.py 1147–1149](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py#L1147) 打出 token 数和最大并发。拿 H100 FP8 的默认参数算一遍：
 
@@ -79,7 +79,7 @@ vLLM 的分账顺序是：可用显存 = gpu_memory_utilization × 整卡显存�
 
 「其他」一栏里，激活峰值和采样器预热取大的一个。采样器预热按 max-num-seqs 条假请求跑一次（[gpu_model_runner.py 5930](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_model_runner.py#L5930)），默认 1024 条时要 1.74 GiB，比 8192 token 的激活还大。CUDA graph 0.85 GiB 来自 51 个捕获尺寸。这两项都由 max-num-seqs 决定，第 6 章再展开。
 
-## 1.4 和公开日志对账
+### 1.4 和公开日志对账
 
 规划器的口径要和真实启动日志对得上才有用。我们找了三条带完整显存日志的公开记录：
 
@@ -91,13 +91,13 @@ vLLM 的分账顺序是：可用显存 = gpu_memory_utilization × 整卡显存�
 
 #22344 是唯一一条参数全部公开的单卡日志，单测把它钉成回归用例。另外两条用来确认 TP2 和投机解码的口径方向对。
 
-# 第 2 章：单卡放不放得下
+## 第 2 章：单卡放不放得下
 
 先把六张卡和六种组合摊开。格子里是 40K 上下文的并发，用的是源码按卡型给的默认 max-num-seqs 和 batched（[arg_utils.py 2950–3012](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/engine/arg_utils.py#L2950)），gmu 0.92：
 
 ![单卡放不放得下：六张卡乘六种组合](assets/24-qwen3-32b-deploy/fig-03.svg)
 
-## 2.1 24 GB：4090 默认参数起不来
+### 2.1 24 GB：4090 默认参数起不来
 
 ```text
 -- 显存账（每卡）
@@ -125,7 +125,7 @@ bash serve.sh 4090-awq   # AWQ + fp8 KV，gmu 0.95，max-model-len 16384，max-n
 
 fp8 KV 把每 token 的字节砍半，max-num-seqs 8 让采样器预热降到 0.01 GiB、graph 只抓 5 个尺寸。代价是上下文只有 16K，并发 1.68。AWQ 这里有个容易误会的地方：加 `--quantization awq` 也会被 [auto_awq.py 263](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/quantization/auto_awq.py#L263) 的 override 改走 Marlin kernel，日志打 [auto_awq.py 451](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/quantization/auto_awq.py#L451) 的「Using ... for AutoAWQMarlinLinearMethod」。看到 [auto_awq.py 327](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/quantization/auto_awq.py#L327) 的「Falling back to unoptimized AWQ kernels」就要警惕，#40121 里 Marlin 单流 22 tok/s，退回原始 AWQ kernel 只有 4.8[[15]](https://github.com/vllm-project/vllm/issues/40121)。
 
-## 2.2 32 GB：5090 多出来的显存全给 KV
+### 2.2 32 GB：5090 多出来的显存全给 KV
 
 ```bash
 bash serve.sh 5090-awq   # AWQ + fp8 KV，max-num-seqs 32，batched 4096
@@ -142,7 +142,7 @@ bash serve.sh 5090-awq   # AWQ + fp8 KV，max-num-seqs 32，batched 4096
 
 同样的 AWQ 权重，5090 比 4090 多 8 GB，KV 池从 3.4 GiB 涨到 9.6 GiB，40K 上下文能开 1.92 条。Spheron 测到 5090 跑 AWQ 约 1,100 tok/s、显存占用约 22 GB，4090 约 650[[14]](https://www.spheron.network/blog/rtx-5090-vs-rtx-4090/)。NVFP4 是另一个选项，#22783 的加载日志显示常驻 21.27 GiB[[16]](https://github.com/vllm-project/vllm/issues/22783)，比 AWQ 多 3.1 GiB，KV 池相应变小，40K 并发 1.30（估算）。在没有 FP4 指令的卡上加载 NVFP4 会打 [nvfp4/marlin.py 35](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/kernels/linear/nvfp4/marlin.py#L35) 的警告，退到 Marlin weight-only。
 
-## 2.3 48 GB：L40S 要靠 fp8 KV
+### 2.3 48 GB：L40S 要靠 fp8 KV
 
 ```bash
 bash serve.sh l40s-fp8   # FP8 权重 + fp8 KV，max-num-seqs 64，batched 4096
@@ -159,7 +159,7 @@ bash serve.sh l40s-fp8   # FP8 权重 + fp8 KV，max-num-seqs 64，batched 4096
 
 FP8 权重 32 GiB 放进 44.4 GiB 的卡，KV 只剩 7.2 GiB，不加 fp8 KV 时 40K 并发 0.72。规划器按 FP8 Marlin（W8A16）算 L40S 的权重路径，起服务后看 [kernels/linear/\_\_init\_\_.py 779](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/kernels/linear/__init__.py#L779) 的「Selected ... for」确认实际选中的 kernel。A100 的情况更明确：Ampere 没有 FP8 tensor core，gpustack 在 A100 上测到 FP8（Marlin）吞吐 1563.33 tok/s，低于 BF16 的 1730.98，TPOT 从 149.67 ms 涨到 339.76 ms[[17]](https://docs.gpustack.ai/2.0/performance-lab/qwen3-32b/a100/)。A100 上要省显存，选 AWQ（1767.21）比 FP8 合适。
 
-## 2.4 80 GB 以上：FP8 默认参数就够
+### 2.4 80 GB 以上：FP8 默认参数就够
 
 ```bash
 bash serve.sh h100-fp8   # 默认参数
@@ -177,7 +177,7 @@ bash serve.sh h20-fp8    # H20 96G，KV 池比 H100 多 15 GiB
 
 H100 上 BF16 的 KV 池 8.8 GiB，40K 并发 0.88，单卡 BF16 只适合短上下文。FP8 的精度代价很小，gpustack 引用的结论是「FP8 quantization can achieves less than 1% accuracy drop」，H100 上的吞吐提升是三种优化里最大的一项，量化 +50.6%，换引擎 +13.0%，chunked prefill +7.0%[[4]](https://docs.gpustack.ai/2.0/performance-lab/qwen3-32b/h100/)。H20 的算力只有 H100 的零头，显存带宽 4.0 TB/s 反而更高，Qwen3-32B 的 decode 吃带宽，所以 H20 FP8 的 c1 估算是 83 tok/s，比 H100 的 70 还高。
 
-# 第 3 章 两张卡：TP2 一份还是两份单卡
+## 第 3 章 两张卡：TP2 一份还是两份单卡
 
 ```text
 -- 两张卡怎么用：TP2 一份，还是两份单卡（KV 是每个副本的，c1 / c32 是 decode 带宽估算）
@@ -199,7 +199,7 @@ TP2 时每卡只存 4 个 KV 头，每 token 字节减半，权重也减半，�
 
 两份单卡的好处是故障隔离和没有 all-reduce，代价是 KV 分成两半。有 NVLink 的 H100 上，TP2 FP8 的 40K 并发 10.70，两份单卡 FP8 合计 7.56，c32 合计 3101 对 2016（估算）。4090 和 L40S 没有 NVLink，all-reduce 走 PCIe，每步多 4.5 ms（估算），2×4090 TP2 的 c1 估算 55，仍高于单卡的 38。两份单卡各自只剩 2.5 GiB KV，40K 一条都装不下，TP2 仍然划算。
 
-## 3.1 2×3090：CUDA graph 只抓 4 个尺寸
+### 3.1 2×3090：CUDA graph 只抓 4 个尺寸
 
 ```bash
 bash serve.sh 3090x2-awq   # TP2 AWQ，gmu 0.75，max-num-seqs 32，capture [1,2,4,8]
@@ -216,11 +216,11 @@ bash serve.sh 3090x2-awq   # TP2 AWQ，gmu 0.75，max-num-seqs 32，capture [1,2
 
 #40121 在 2×3090 NVLink 上用 v0.18.1 跑 AWQ TP2，CUDA graph 回放到 16–64 这几个尺寸时触发 Xid 13[[15]](https://github.com/vllm-project/vllm/issues/40121)。绕法是 `--compilation-config` 里只抓 [1, 2, 4, 8]，单流 22 tok/s，32 并发合计约 720。规划器估算单流 40，比值 0.55，差距来自 graph 只覆盖到 8，更大的批全走 eager。这一档能用，但并发上去以后吞吐打折，我们只把它列为入门档。
 
-## 3.2 PP 和 LoRA 的两个坑
+### 3.2 PP 和 LoRA 的两个坑
 
 #30128 在 Ray 集群上用 4090 D 跑 FP8，PP5 时报错，PP 不超过 3 正常[[19]](https://github.com/vllm-project/vllm/issues/30128)。64 层除以 5 除不尽，[distributed/utils.py 232](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/utils.py#L232) 会打「Hidden layers were unevenly partitioned」，各 stage 的层数不等。单机多卡优先 TP，PP 留给跨机。#17822 在 0.8.5 上 TP2 加一个 LoRA，V1 引擎在 CUDA graph 捕获时 OOM，V0 正常，日志里 KV 已经分到 82,128 token[[20]](https://github.com/vllm-project/vllm/issues/17822)。带 LoRA 时 gmu 要比不带时留出更多余量。
 
-# 第 4 章：长上下文和 fp8 KV
+## 第 4 章：长上下文和 fp8 KV
 
 recipe 默认上下文 40960，第 41–47 行给了 YaRN 到 131072 的写法（factor 4.0，original 32768），注释提醒 32K 以下的请求可能掉点[[3]](https://github.com/vllm-project/vllm/blob/0d6f92a/recipes/models/Qwen/Qwen3-32B.yaml)。131072 一条请求 bf16 KV 32 GiB，H100 FP8 的 KV 池 37.83 GiB 只够 1.18 条，换 fp8 KV 是 2.36 条（估算）。只做短对话的服务反过来压，recipe 第 225 行建议 `--max-model-len 4096`，max-model-len 越小，采样器和 graph 之外的余量越多，调度也越不容易抢占。
 
@@ -228,7 +228,7 @@ fp8 KV 是 24–48 GB 卡上收益最大的一个开关，KV 字节直接减半�
 
 压测时有一处要和 recipe 对齐：recipe 第 232 行要求服务端加 `--no-enable-prefix-caching`，第 234–243 行用 random 1024/1024、128 条[[3]](https://github.com/vllm-project/vllm/blob/0d6f92a/recipes/models/Qwen/Qwen3-32B.yaml)。random 数据集的前缀不会命中，但 prefix caching 的哈希和块管理仍有开销，不关掉和 recipe 的数字对不上。bench.sh recipe 模式照这个口径跑。
 
-# 第 5 章 投机解码：EAGLE3 和 ngram
+## 第 5 章 投机解码：EAGLE3 和 ngram
 
 ```text
 -- EAGLE3（recipe 49–53：RedHatAI/Qwen3-32B-speculator.eagle3，k=3）
@@ -257,7 +257,7 @@ serve.sh 把 max-num-seqs 设成 32，原因在 CUDA graph 的上限：投机解
 
 ngram 不加载模型、不占显存，只在 prompt 里找重复片段当草稿（[speculative.py 531](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/speculative.py#L531) / [534](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/speculative.py#L534) 的 prompt_lookup_max / min）。改写、代码补全、RAG 引用原文这类输出大段照抄输入的负载，ngram 的接受率不比 EAGLE3 差，24 GB 卡上显存紧张时可以先试它。
 
-# 第 6 章 负载画像：max-num-seqs、batched 和 CUDA graph
+## 第 6 章 负载画像：max-num-seqs、batched 和 CUDA graph
 
 ```text
 -- 源码默认值（arg_utils.py 2950–3012，#17885）
@@ -283,9 +283,9 @@ ngram 不加载模型、不占显存，只在 prompt 里找重复片段当草稿
 
 v0.21.0 以后，CUDA graph 的显存在 profiling 阶段就计入，启动日志会提示等价的旧 gmu 和建议值（[gpu_worker.py 780–814](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py#L780)）。H100 FP8 默认参数下 graph 0.85 GiB，旧口径的 gmu 等于 0.9093，想保住升级前的 KV 池就提到 0.9307。CUDA graph 的尺寸表在 [config/vllm.py 2465–2490](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py#L2465) 和 [2588–2610](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py#L2588)，balanced 档 51 个，interactivity 档 76 个，最大都是 512。
 
-# 第 7 章：对照 SGLang
+## 第 7 章：对照 SGLang
 
-## 7.1 按显存档给默认值
+### 7.1 按显存档给默认值
 
 SGLang 在 [handle_gpu_memory_settings](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L47) 里按 GPU 显存给 chunked_prefill_size 和 decode CUDA graph 的 max_bs[[23]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py)，和 vLLM 按卡型给 batched / max-num-seqs 是同一个思路，档位切得更细（[memory_hook.py 89–171](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L89)）：
 
@@ -300,7 +300,7 @@ SGLang 在 [handle_gpu_memory_settings](https://github.com/sgl-project/sglang/bl
 
 <35 GiB 这一档的注释（[memory_hook.py 102–106](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L102)）专门提到 5090：「32GB Blackwell (RTX 5090) can hold decode cuda graphs well past bs=24; the previous cap forced eager decode at bs>=32 and collapsed high-concurrency throughput vs vLLM」。SGLang 之前把 graph 上限压得太低，32 并发以上走 eager，吞吐输给了 vLLM，后来提到 48。SGLang 还会把 max_bs 压到 max_running_requests 以内（[memory_hook.py 182–188](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L182)）。vLLM 这边没有对应的逻辑，max-num-seqs 设小以后 graph 尺寸跟着变少，效果相近。
 
-## 7.2 mem_fraction_static 的算法
+### 7.2 mem_fraction_static 的算法
 
 SGLang 的 mem_fraction_static 定义为（权重 + KV 池）/ 整卡显存，默认值由一个预留公式反推（[memory_hook.py 281–328](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L281)）：预留 = 512 + max(chunked, 2048) × 1.5 + tp × pp / 8 × 1024 + graph 预留（MiB），60 GiB 以上的卡至少 10240，DeepEP 和 XPU 再各加 2048。graph 预留在 [reserve_for_graph_mb](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py#L357)：decode max_bs × 2，非 MLA 模型再加 prefill 捕获尺寸数 × 8。按这个公式算 Qwen3-32B 在 TP1 下的默认值：
 
@@ -316,7 +316,7 @@ SGLang 的默认值比 vLLM 保守，在 Qwen3-32B 这种 KV 吃紧的模型上�
 
 工具调用的 parser 名字两边不同。SGLang cookbook 给 Qwen3 写的是 `--reasoning-parser qwen3` 和 `--tool-call-parser qwen25`[[25]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/cookbook/autoregressive/Qwen/Qwen3.mdx)，vLLM recipe 第 30–40 行是 `--reasoning-parser qwen3` 和 `--tool-call-parser hermes`[[3]](https://github.com/vllm-project/vllm/blob/0d6f92a/recipes/models/Qwen/Qwen3-32B.yaml)。换引擎时 parser 名字跟着换，bench.sh smoke 的工具调用用例两边都能跑。
 
-## 7.3 公开对比数据
+### 7.3 公开对比数据
 
 | 来源 | 硬件与版本 | 口径 | 结果 |
 |-|-|-|-|
@@ -328,7 +328,7 @@ SGLang 的默认值比 vLLM 保守，在 Qwen3-32B 这种 KV 吃紧的模型上�
 
 2025 年 5 月的两条 issue 里 SGLang 领先，长输入和 FP8 上差距明显。到 v0.11.0 前后的两组第三方基准，BF16 上 vLLM 反超 SGLang 两到四成。gpustack 的 SGLang FP8 跑到 4005.32，没有给同版本 vLLM FP8 的数字，FP8 这一项我们没有可比的公开数据。引擎之间的差距随版本变动很大，选引擎前在自己的卡和负载上跑一遍 bench.sh，比引用任何一篇博客都可靠。
 
-# 第 8 章 Qwen3.5-27B：KV 小四倍的混合模型
+## 第 8 章 Qwen3.5-27B：KV 小四倍的混合模型
 
 Qwen3.5-27B 是 Gated DeltaNet 线性注意力和全注意力的混合模型，64 层里 48 层 GDN、16 层全注意力，原生 262144 上下文，带一个 MTP 层和视觉塔[[28]](https://huggingface.co/Qwen/Qwen3.5-27B)。recipe 要求 vLLM 0.17.0 以上，工具调用换成 `qwen3_coder`（第 34–38 行），只做文本时加 `--language-model-only`（第 49–52 行）跳过视觉塔[[7]](https://github.com/vllm-project/vllm/blob/0d6f92a/recipes/models/Qwen/Qwen3.5-27B.yaml)。
 
@@ -372,9 +372,9 @@ bash serve.sh qwen35-27b   # 1×H100 Qwen3.5-27B-FP8，262K 上下文，--langua
 
 混合模型的显存日志目前还不太可信。#40691 报告 Qwen3.5 的 KV cache size 日志算错，PR #40694 修了[[31]](https://github.com/vllm-project/vllm/issues/40691)。#37121 报告混合模型的 KV 显存被高估约 7 倍，至今未关[[32]](https://github.com/vllm-project/vllm/issues/37121)。#41619 在 WSL2 上的 RTX PRO 6000 跑 Qwen3.6-27B-FP8，Mamba 状态分配 OOM，换 SGLang 同样 OOM[[33]](https://github.com/vllm-project/vllm/issues/41619)。recipe 排障段还给了两条：graph 捕获 OOM 时调小 `--max-cudagraph-capture-size`（默认 512，来自 PR #34571），不需要思考时加 `--default-chat-template-kwargs '{"enable_thinking": false}'`[[7]](https://github.com/vllm-project/vllm/blob/0d6f92a/recipes/models/Qwen/Qwen3.5-27B.yaml)。
 
-# 第 9 章：最佳卡配置
+## 第 9 章：最佳卡配置
 
-## 9.1 估算和实测
+### 9.1 估算和实测
 
 decode 每一步要把权重和当前 KV 从显存读一遍，单流速度近似等于有效带宽除以每步字节数。规划器按 75% 的带宽利用率估算：
 
@@ -402,7 +402,7 @@ decode 每一步要把权重和当前 KV 从显存读一遍，单流速度近似
 
 Spheron 的 H100 FP8 单流 65–80 tok/s[[34]](https://www.spheron.network/blog/deploy-qwen3-gpu-cloud/)，和估算 70 对得上。偏差大的三条都有带宽以外的原因：#40121 的 graph 只抓到 8[[15]](https://github.com/vllm-project/vllm/issues/40121)，#27649 是 v0.11.0 配 CUDA 13.0 跑 RTX PRO 6000，首 token 55 s、15 tok/s[[35]](https://github.com/vllm-project/vllm/issues/27649)，jarvislabs 的 ShareGPT 里长短不一的 prefill 插进了 decode 批[[18]](https://jarvislabs.ai/blog/vllm-sglang-trtllm-comparison)。实测与估算的比值只能帮助定位偏差，0.8 不能作为配置正常的验收阈值。比较前需对齐模型、版本、输入输出长度、并发和计时口径，再结合实际 kernel、CUDA Graph、显存与错误日志判断。
 
-## 9.2 十六种配置排在一起
+### 9.2 十六种配置排在一起
 
 ```text
 -- 卡配置排行（c1 / c32 是 decode 带宽估算，全部是估算）
@@ -427,7 +427,7 @@ Spheron 的 H100 FP8 单流 65–80 tok/s[[34]](https://www.spheron.network/blog
 
 ![按预算选卡：四档推荐和两条不推荐](assets/24-qwen3-32b-deploy/fig-07.svg)
 
-## 9.3 按预算选
+### 9.3 按预算选
 
 | 预算 | 配置 | serve.sh 档位 | KV token / 并发（估算） | c1 / c32 tok/s（估算） | 公开实测 |
 |-|-|-|-|-|-|
@@ -441,9 +441,9 @@ Spheron 的 H100 FP8 单流 65–80 tok/s[[34]](https://www.spheron.network/blog
 
 不推荐的两档：H100 单卡 BF16，KV 不够一条 40K，要 BF16 就上 TP2 或 H200。L40S 单卡 FP8 不加 fp8 KV，并发 0.72。精度不让步、一定要 BF16 的场景，单卡里只有 H20（并发 2.35）和 H200（6.52）开得满 40K。
 
-# 第 10 章 实验：先算账，再起服务，再压测
+## 第 10 章 实验：先算账，再起服务，再压测
 
-## 10.1 不需要 GPU 的部分
+### 10.1 不需要 GPU 的部分
 
 ```bash
 cd zero-to-vllm/24-qwen3-32b-deploy
@@ -458,7 +458,7 @@ python3 -m unittest test_deploy_planner -v                                 # 23 
 
 先拿自己的卡跑 mem，看 KV 池是不是正的、并发够不够业务的上下文。gmu、max-num-seqs、batched、kv-dtype 四个参数对 KV 池的影响在这里都能先看到，不用反复起服务。
 
-## 10.2 起服务和看日志
+### 10.2 起服务和看日志
 
 serve.sh 把日志落到 `results/<档位>.log`，同时过滤出要看的几行：
 
@@ -473,7 +473,7 @@ serve.sh 把日志落到 `results/<档位>.log`，同时过滤出要看的几行
 | `Graph capturing finished` | [gpu_model_runner.py 6517](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_model_runner.py#L6517) | graph 用了多少显存、多少秒 |
 | `Setting attention block size` | [platforms/interface.py 1114](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/platforms/interface.py#L1114) | Qwen3.5 混合层的块大小 |
 
-## 10.3 压测
+### 10.3 压测
 
 ```bash
 bash bench.sh smoke                 # 17×19 要答 323；工具调用要解析出 get_weather
@@ -486,9 +486,9 @@ bash bench.sh metrics               # EAGLE3 接受长度、KV 使用率
 
 拿到 Output token throughput 以后，除以第 9 章的估算得到比值。0.8 以上说明配置和 kernel 都正常。0.6 以下先查三件事：线性层 kernel 有没有退回慢路径，CUDA graph 有没有覆盖到压测的并发，prefill 有没有插进 decode 批。开了 EAGLE3 的档位，接受长度低于 2 就把 k 降到 1。
 
-# 第 11 章：坑与看法
+## 第 11 章：坑与看法
 
-## 11.1 踩过的坑
+### 11.1 踩过的坑
 
 **照 recipe 的最低显存买卡**。AWQ 的 20 GB 只够放权重。4090 用默认参数起来，日志里 Maximum concurrency 是 0.18，第一条 40K 请求进来就会被拒或者一直排队。
 
@@ -502,7 +502,7 @@ bash bench.sh metrics               # EAGLE3 接受长度、KV 使用率
 
 **拿混合模型的 KV 日志做容量规划**。Qwen3.5 的 KV 日志有过算错的版本，混合模型的显存高估问题还开着。容量以压测时的 `vllm:kv_cache_usage_perc` 为准。
 
-## 11.2 我们的看法
+### 11.2 我们的看法
 
 第一，稠密 32B 模型的部署瓶颈在 KV 池。权重量化把 61 GiB 压到 18–32 GiB 之后，剩下的显存能装多少 token 决定了上下文和并发。所以 fp8 KV 和 TP2 这两个开关的收益常常比换权重格式更大，2×H100 从两份单卡换成 TP2 FP8，40K 并发从 7.56 涨到 10.70，没有动任何精度。
 
@@ -512,7 +512,7 @@ bash bench.sh metrics               # EAGLE3 接受长度、KV 使用率
 
 第四，Qwen3.5-27B 这类混合模型把稠密模型的瓶颈挪开了。KV 只有四分之一，262K 上下文在单卡 H100 上能开两三条。代价是显存日志、prefix caching 和块大小都还在变，生产上用它之前，至少跑一遍长上下文压测，看实际的 KV 使用率。
 
-# 第 12 章：起服务前的核对清单
+## 第 12 章：起服务前的核对清单
 
 ![起服务前逐条核对：从格式到日志里的那几行](assets/24-qwen3-32b-deploy/fig-08.svg)
 
@@ -528,7 +528,7 @@ bash bench.sh metrics               # EAGLE3 接受长度、KV 使用率
 > - EAGLE3：k=3、max-num-seqs 32；接受长度低于 2 就降 k。
 > - SGLang 对照：4090 上要手动调高 `--mem-fraction-static`，parser 换成 qwen25。
 
-## 学到的
+### 学到的
 
 这一篇的做法和 VLLM-23 一样，先把账算清楚再动手。Qwen3-32B 的账比 DeepSeek 简单，权重格式只有四种，KV 每 token 256 KiB 是一个常数。账简单，所以每一档都能和公开日志对上：#22344 的 5090 D 日志差 1 个 token，LMCache 和 #28919 的差距也都能说清来源。规划器校准以后，换一张卡只需要改一个参数。
 
@@ -536,11 +536,11 @@ bash bench.sh metrics               # EAGLE3 接受长度、KV 使用率
 
 回到导读第一句，80 GB 以上的单卡直接上 FP8。这一句在 H100 和 H20 上都成立，在 A100 上不成立，原因是 A100 没有 FP8 tensor core。下一次换模型或换卡，先看权重放下以后 KV 池还剩多少，再看卡的架构能不能让量化格式走快路径。
 
-## 延伸阅读
+### 延伸阅读
 
 [VLLM-25｜实战｜Qwen3.8-27B 部署：混合注意力的显存账](./25-qwen38-27b-deploy.md) 把第 8 章预告的混合模型独立展开。同样是 27B 量级，Qwen3-32B 是 64 层全注意力，KV 每 token 256 KiB，长上下文时 KV 池是唯一的大头；Qwen3.8-27B 是 48 层 Gated DeltaNet 加 16 层全注意力，全注意力层 KV 只有 64 KiB/token，GDN 层每条序列只占一份和长度无关的固定状态（147 MiB 起），代价是混合层块大小被抬到 784–1600、消费卡要按 FP4 名单选 checkpoint。两篇对照着读，先问模型是纯稠密还是混合注意力，再决定容量规划把钱花在 KV 池还是权重和固定状态上。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
 

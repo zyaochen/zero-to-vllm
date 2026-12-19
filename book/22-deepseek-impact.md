@@ -6,9 +6,9 @@
 >
 > **代码**：[22-deepseek-impact](../22-deepseek-impact)。ds_impact.py 有七个场景：kvbytes 算 MHA / MLA / V3.2 / V4 / V4.1 每 token 的 KV 字节。eplb 是 vLLM `policy/default.py` 的纯 Python 移植，复现 vLLM 单测的期望布局。replay 数 V4.1 有界重放省下的 token×层。adaptive 移植 DSpark 自适应验证的 argmax。components 列出每个 DeepSeek 组件进两个引擎的方式。grep 和 lines 复现正文里的提交计数和代码行数。22 个单测钉住正文的数字。只用 Python 标准库。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## DeepSeek 专项不替换为 Qwen
+### DeepSeek 专项不替换为 Qwen
 
 本章 DeepSeek 的 MLA、专家并行和专属组件保留原对象。通用案例转到双模型后，可以对比 MoE 的权重驻留与通信问题，但 Qwen 的 GDN 状态不能用 MLA latent 公式代算。
 
@@ -26,7 +26,7 @@
 
 和前面各章的关系：VLLM-06 讲 attention 后端选择，这里是 MLA 和稀疏 MLA 怎么塞进那套选择。VLLM-08 讲前缀缓存，V4.1 的有界重放改的是“命中前缀以后还要算什么”。VLLM-11 讲 EP 和 MoE，这里是 DeepEP、DeepGEMM、EPLB 和 DBO 的细节。VLLM-13 讲投机解码，MTP 和 DSpark 是它的 DeepSeek 特化。VLLM-21 是同一个 30 天窗口的全景，这一篇只追 DeepSeek 这一条线。
 
-# 第 1 章 问题：一个 DeepSeek 部署命令里有多少个 DeepSeek 组件
+## 第 1 章 问题：一个 DeepSeek 部署命令里有多少个 DeepSeek 组件
 
 先看 vLLM 官方 recipe 给 DeepSeek-V4.1-Flash 的默认命令[[4]](https://github.com/vllm-project/vllm/blob/0d6f92a/recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml)。它要求 vLLM 不低于 0.31.0，默认变体是 MXFP4 专家权重，最少 614 GB 显存；张量并行在 H100 上是 8，B200 / GB300 上是 2，其余是 4。投机解码配置是 `dspark`、5 个草稿 token、`enable_adaptive_verification: true`。AMD 覆盖成 false，注释写着 vLLM 目前拒绝这个开关。H100 要额外加 `--engram-config '{"cpu_offload":true}'` 和 `VLLM_USE_V2_MODEL_RUNNER=1`。AMD 用 `--moe-backend aiter`。V4 博客给的启动参数是另一组[[5]](https://vllm.ai/blog/2026-04-24-deepseek-v4)：
 
@@ -94,13 +94,13 @@ vllm serve deepseek-ai/DeepSeek-V4 \
 
 vLLM 在 MLA（60 对 29）和 DeepGEMM（21 对 9）上提交更多，SGLang 在 V4（127 对 30）、V4.1（100 对 68）、重放（53 对 28）、DSpark（50 对 25）上更多。这和两边的分工对得上：vLLM 的 MLA 后端目录下有 26 个文件，长期承担多硬件的 MLA 适配；SGLang 在 V4 / V4.1 上仍在大量修。`deepinfer` 两边都是 0，没人在提交标题里提它，同源关系只写在博客和 DeepInfer 的致谢里。
 
-# 第 2 章 原理：DeepSeek 三类开源物进入 vLLM 的路径
+## 第 2 章 原理：DeepSeek 三类开源物进入 vLLM 的路径
 
 时间线先摆出来。2024 年 5 月 DeepSeek-V2 提出 MLA[[13]](https://arxiv.org/abs/2405.04434)，2024 年 12 月 V3 加上 MTP、无辅助损失的负载均衡和 FP8 训练[[14]](https://arxiv.org/abs/2412.19437)。2025 年 2 月 24 日到 28 日的 Open Source Week 连放五个仓库：FlashMLA（H800 上 3000 GB/s、580 TFLOPS，页大小 64）、DeepEP（高吞吐和低延迟两种模式，FP8 dispatch）、DeepGEMM（FP8 GEMM 1350+ TFLOPS，核心约 300 行）、DualPipe 和 EPLB、3FS（6.6 TiB/s）[[1]](https://github.com/deepseek-ai/open-infra-index)；第六天公开线上推理系统，每个 H800 节点 prefill 73.7k、decode 14.8k tok/s，成本利润率 545%[[15]](https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md)。同年 4 月 DeepSeek 写明自己的推理引擎“built upon vLLM”，是“an early fork of vLLM from over a year ago”，因为分叉太深、内部依赖太多，决定不开源整个引擎，而是把组件抽成独立库回馈上游，并承诺新模型 Day-0 支持[[2]](https://github.com/deepseek-ai/open-infra-index/blob/main/OpenSourcing_DeepSeek_Inference_Engine/README.md)。ISCA 2025 的论文把这套系统背后的硬件约束写成了文章[[16]](https://arxiv.org/abs/2505.09343)。
 
 vLLM 这边对应的是一连串模型博客：V3.2（2025-09-29）、GB300 上的稀疏注意力对比（2026-02-13）、V4（2026-04-24）、DSpark（2026-08-14）、V4.1-Flash Day-0（2026-10-07）、V4.1 PD + Wide-EP（2026-10-23）。下面按代际读，每一节都回答同一组问题：DeepSeek 给了什么，vLLM 改了哪一层，代价落在哪里。
 
-## 2.1 MLA：把 KV cache 的形状从“头”改成“潜向量”
+### 2.1 MLA：把 KV cache 的形状从“头”改成“潜向量”
 
 MLA 的核心是把每个 token 的 K、V 投影到一个 512 维的潜向量，再加一段 64 维的解耦 RoPE key[[13]](https://arxiv.org/abs/2405.04434)。cache 里只存这个潜向量，不再为每个头单独存 K 和 V。V3 有 61 层、128 个头、头维 128，按 MHA 存 BF16 每层每 token 是 2×128×128×2 = 65536 B；V3 的 RoPE 头维另算，按等价 MHA（192 维 K、128 维 V）是 81920 B。MLA BF16 只要 (512+64)×2 = 1152 B，是等价 MHA 的 1/71.1：
 
@@ -122,7 +122,7 @@ MLA 还改了 attention 的计算形状。decode 时把 W_UK 吸收进 Q、W_UV 
 
 FP8 布局是 vLLM 自己定的：512 B 的 NoPE 部分按 FP8 存，4 个 fp32 scale 共 16 B，64 维 RoPE 仍存 BF16 共 128 B，合计 656 B[[19]](https://vllm.ai/blog/2025-09-29-deepseek-v3-2)。这个布局后来被 V3.2、V4 沿用，#58305[[20]](https://github.com/vllm-project/vllm/pull/58305) 又给不带 RoPE 的模型在 SM120 上做了更紧凑的 FP8 行。MTP 的草稿头在 [DeepSeekMTP](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/models/deepseek_mtp.py#L240)，572 行，作为 VLLM-13 讲过的 drafter 之一接进投机解码。
 
-## 2.2 kernel：分叉、pin 上游、还是重新打包
+### 2.2 kernel：分叉、pin 上游、还是重新打包
 
 DeepSeek 开源的 kernel 库进 vLLM 有三种方式，ds_impact.py 的 components 场景把它们列在一起：
 
@@ -161,7 +161,7 @@ kernel 进来以后，要挂到 vLLM 的后端选择上才有用。DeepGEMM 默�
 
 MegaMoE 是 DeepGEMM 里把 dispatch、两层 GEMM 和 combine 融成一个 kernel 的 MoE 实现。#58053[[28]](https://github.com/vllm-project/vllm/pull/58053) 先把它抽成独立后端，#61538[[29]](https://github.com/vllm-project/vllm/pull/61538) 再把各种精度收到一张特性矩阵后面并加上 NVFP4。它的门槛写在 [check_deep_gemm_mega_moe_supported](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py#L188)：只认 SM100 家族，hidden size 和 intermediate size 都必须是 128 的倍数。[NATIVE_MEGA_MOE_BACKENDS](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/kernel.py#L166) 把它标成“原生 MegaMoE 后端”，选中以后 EP 通信由 kernel 自己做，不再走 all2all manager。DeepSelect 是 V3.2 以后稀疏 indexer 的 top-k kernel，[SparseIndexerTopkBackend](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/kernel.py#L172) 第 174 行加了 `deep_select` 选项，文档注明只支持 SM100a / SM103a。
 
-## 2.3 Wide-EP：DeepEP、EPLB 和 DBO
+### 2.3 Wide-EP：DeepEP、EPLB 和 DBO
 
 DeepSeek 第六天公开的线上部署是大 EP：prefill 每个单元 4 节点 32 卡，decode 18 节点 144 卡，每卡只放少量专家，靠 EPLB 加冗余专家把负载摊平，靠双微批把通信藏在计算后面[[15]](https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md)。vLLM 把这三件事分别做成了 all2all 后端、EPLB 和 DBO，large-scale serving 博客在 H200 上测到 2.2k tok/s/GPU[[27]](https://vllm.ai/blog/2025-12-17-large-scale-serving)。
 
@@ -195,7 +195,7 @@ DeepSeek 第六天公开的线上部署是大 EP：prefill 每个单元 4 节点
 
 DBO 的门槛比其他组件都多。[\_get_dbo_unsupported_features](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py#L3262) 在 `VLLM_USE_V2_MODEL_RUNNER` 没有显式设置时直接把 DBO 列为不支持，注释写着 V2 下的 DBO 还在开发，要显式设环境变量；设了以后仍然不支持 LoRA、PP、PCP、多模态、hybrid 模型和 PIECEWISE CUDA graph。[\_raise_dbo_thresholds_for_spec_decode](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py#L3240) 在投机解码时把阈值抬到“微批数 × decode query 长度”。V4.1 的 Engram 层直接拒绝 DBO（[vllm.py 1495](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py#L1495)：“DeepSeek V4.1 Engram does not support DBO or microbatching”）。ROCm 上 DeepEP 高吞吐加 DBO 时自动关掉异步调度，因为那个组合会破坏 DP+EP 的生成精度（[vllm.py 1661](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py#L1661)）。这个月 #61464[[38]](https://github.com/vllm-project/vllm/pull/61464) 让 MRV2 的 DBO 支持投机解码和 DCP，#63372[[39]](https://github.com/vllm-project/vllm/pull/63372)、#63476[[40]](https://github.com/vllm-project/vllm/pull/63476)、#60735[[41]](https://github.com/vllm-project/vllm/pull/60735) 修的都是两个微批各自的状态：路由专家行、失败上报、DeepEP 高吞吐缓冲区跨流的生命周期。
 
-## 2.4 V3.2：稀疏注意力多出一份 indexer cache
+### 2.4 V3.2：稀疏注意力多出一份 indexer cache
 
 V3.2-Exp 的 DSA（DeepSeek Sparse Attention）在 MLA 前面加了一个轻量 indexer：每个 query 先用 FP8 的小头和全部历史 key 算一遍 logits，选出 top-2048 个位置，MLA 只在这 2048 个位置上算[[19]](https://vllm.ai/blog/2025-09-29-deepseek-v3-2)。对 vLLM 来说，这意味着每层多一份 indexer K cache，它和 MLA 主 cache 的页大小、精度都不同：MLA 是 656 B 的 FP8 行，indexer K 是 128 维 FP8 加 4 B scale 共 132 B，FP4 版本 64 + 4 = 68 B（[\_indexer_k_cache_head_dim](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/models/deepseek_v41/attention.py#L101)）。上面 kvbytes 里 V3.2 每层 788 B，就是 656 + 132。
 
@@ -203,7 +203,7 @@ indexer 的 logits 由 DeepGEMM 的 `fp8_mqa_logits` 计算，top-k 一开始用
 
 稀疏不是免费的。GB300 博客对比了 V3.2 的 DSA 和 R1 的 MLA：DSA 的 attention kernel 时间是 MLA 的 2.7 倍，因为每个 query 都要多跑一遍 indexer；只有上下文足够长、MLA 要读的 KV 足够多时 DSA 才划算，交叉点在 10k–20k token[[46]](https://vllm.ai/blog/2026-02-13-gb300-deepseek)。短请求为主的负载上，V3.2 不会比 R1 快。
 
-## 2.5 V4：五种 cache、三个页桶
+### 2.5 V4：五种 cache、三个页桶
 
 V4 把注意力换成混合压缩：c4a 层每 4 个位置压一条（8 个位置加权、步长 4），从中选 top-512。c128a 层每 128 个位置压一条，k = 8192。再加一个不压缩的 128 位置滑动窗口。1.6T 的 Pro 和 285B 的 Flash 都支持 1M 上下文。按博客的口径，V3.2 风格的 cache 在 1M 上下文要 83.9 GiB，V4 的混合压缩只要 9.62 GiB，8.7 倍；FP8 注意力加 FP4 indexer 再省约一半[[5]](https://vllm.ai/blog/2026-04-24-deepseek-v4)。ds_impact.py 复现了这两个数：
 
@@ -223,7 +223,7 @@ V4 把注意力换成混合压缩：c4a 层每 4 个位置压一条（8 个位�
 
 V4 的代码在 `vllm/models/deepseek_v4/` 下，按 amd / nvidia / common / cpu / xpu 分，合计 34831 行。vllm-ascend 和 vllm-mlu 各自独立支持 V4，不在这个数里。
 
-## 2.6 V4.1：Engram、有界重放和 DSpark
+### 2.6 V4.1：Engram、有界重放和 DSpark
 
 V4.1-Flash 是因果 encoder-decoder，decode 激活 16B，prefill 激活 8B。40 层里最后一个 KV-source 层是第 20 层，它和之前的层写全局 KV，层 21–39 不再写 KV，只读前面写好的。全局 KV 用 FP4 压缩，每 token 只要 890 B。SWA 用 FP8，40 层每层 128 个位置。另有 Engram，一种按 n-gram 哈希查表的大嵌入[[47]](https://vllm.ai/blog/2026-10-07-deepseek-v41-flash)。vLLM Day-0 博客给的结果是低并发 1.9 倍、150 TPS 档位 5.3 倍（相对 Day-0 版本），有界重放让 TTFT 降约 30%。
 
@@ -288,7 +288,7 @@ V4.1-Flash 是因果 encoder-decoder，decode 激活 16B，prefill 激活 8B。4
 
 V4.1 还有一批 kernel：Mega-mHC 比 TileLang 版本快 1.14–1.51 倍，MegaGate 1.18–1.31 倍，mHC 多流延迟降约 4%，稀疏 MQA logits 在 512K 上下文快 14–23 倍，MegaAttention + NVFP4 KV 小 45%：#56962、#56266、#57603、#56254、#56935[[47]](https://vllm.ai/blog/2026-10-07-deepseek-v41-flash)，以及 #58634[[59]](https://github.com/vllm-project/vllm/pull/58634) 在 SM100 / SM103 上把小 batch 的 WO-A 和逆 RoPE、MXFP8 量化融在一起，ITL 降 6–7%。#61371[[60]](https://github.com/vllm-project/vllm/pull/61371) 把 FlashMLA 升到 2026.09.30 发布并换成交错的 V4.1 KV 布局，#62745[[61]](https://github.com/vllm-project/vllm/pull/62745)、#58685[[62]](https://github.com/vllm-project/vllm/pull/58685) 是 mHC 的 TileLang 路径和 JIT 监控。V4.1 目录 38686 行，是三代里最大的。
 
-## 2.7 DeepInfer 同源引擎的对齐对比
+### 2.7 DeepInfer 同源引擎的对齐对比
 
 DeepInfer 开源时只做一件事：离线跑 V4.1-Flash，硬件是 SM100 和昇腾 950[[3]](https://github.com/deepseek-ai/DeepInfer)。它有注意力 DP / CP、EP + EPLB、DSpark、SWA 有界重放和 batch invariance，kernel 用 FlashMLA、DeepGEMM、DeepEP、TileKernels、DeepSelect 和 TileLang；重放保留长度由 `DEEPINFER_YOCO_PREFILL_KEEP_TOKENS=140` 控制，DSpark 的 nextn 默认 5。它没有 KV cache 系统、没有 PD 分离、没有 DP 负载均衡。致谢写的是“originally built primarily on vLLM, with additional inspiration from SGLang and TensorRT-LLM”。
 
@@ -298,7 +298,7 @@ vLLM 10 月 23 日的博客拿它当参照[[31]](https://vllm.ai/blog/2026-10-23
 
 这个对比的用处在于 DeepInfer 给了一个单模型、离线、没有服务开销的上界，谁快倒在其次。vLLM 的 decode 离它 6%，说明在线服务那一层（调度、KV 管理、PD、多模型抽象）在 decode 上的成本已经很小；prefill 两边的配置差太多，只能说 vLLM 的 DEP2 曲线“跟得上”。DeepInfer 两边的提交标题里都是 0 次，它对两个主干的影响目前只体现在博客的对照实验里。
 
-## 2.8 复测对齐：把一个大数字拆回 PR
+### 2.8 复测对齐：把一个大数字拆回 PR
 
 同一篇博客的标题数字是 GB300 NVL72 上 954K tok/s/GPU、P90 196 tok/s/user，比单节点聚合部署高 7.9 倍；4 张 B300 上单用户 826 tok/s[[31]](https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep)。这些数字是整机的，能复用的是它拆出来的每一步。博客先量模型：DEP4、128K 上下文、每卡 64 个请求时，MoE 占目标模型 step 的 62%，attention 加 indexer 只占 13%；DEP32 下目标模型 forward 从 64K 的 8.86 ms 到 855K 的 9.53 ms，上下文涨 6.7 倍、时间只多 6.7%。这组数字用的是 #61339[[63]](https://github.com/vllm-project/vllm/pull/61339) 新加的 `vllm bench forward`，按固定形状计时，绕开调度和网络。
 
@@ -306,7 +306,7 @@ vLLM 10 月 23 日的博客拿它当参照[[31]](https://vllm.ai/blog/2026-10-23
 
 最反直觉的是 CPU。未优化的 DEP32 比 DEP16 还慢：每步 17.57 ms 对 13.84 ms，虽然 GPU 执行快 1.1 ms。每层都要全 rank 同步，一个 rank 慢就拖住全体，而 GPU step 越短留给 CPU 的余量越少。博客列的修复按效果排序：NIXL push 和 #61121[[31]](https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep) 把 KV 读从同步改成推送，141K 到 440K tok/s/GPU。#61767[[64]](https://github.com/vllm-project/vllm/pull/61767) 用递归倍增的 CPU all-reduce 替换 Gloo，DP 同步从 10.8 ms 降到 1.5 ms。#61725[[31]](https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep) 每步最多准入 4 个新 KV 加载，460K 到 516K。准入时随 prompt 长度增长的工作从 38.8 ms 降到 6.0 ms。低延迟场景另有 #61868[[65]](https://github.com/vllm-project/vllm/pull/61868) 和 #61869[[31]](https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep) 的专用 decode 路径。这些修复没有一个是 DeepSeek 的组件，但都是 DeepSeek 的部署形态（大 EP、长上下文、PD）逼出来的。
 
-## 2.9 SGLang 对同一批组件的接入方式
+### 2.9 SGLang 对同一批组件的接入方式
 
 SGLang 8fabf5e[[66]](https://github.com/sgl-project/sglang/tree/8fabf5e) 接 DeepSeek 组件的方式和 vLLM 不同。kernel 走 sgl-project 自己打包的 wheel：[pyproject.toml](https://github.com/sgl-project/sglang/blob/8fabf5e/python/pyproject.toml) pin 了 `sgl-deep-ep==0.1.2.post1`、`sgl-deep-gemm==0.2.3.post2`、`tilelang==0.1.12`，FlashMLA 来自 sgl-project 的分叉 3620b63。EPLB 是原样复制：[eplb_algorithms/deepseek.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/eplb/eplb_algorithms/deepseek.py) 第一行写着“This file is copied from https://github.com/deepseek-ai/EPLB/blob/main/eplb.py since that one is not a pypi package”，旁边另加了向量化版本和 elasticity_aware 版本。微批重叠叫 TBO（[two_batch_overlap.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/batch_overlap/two_batch_overlap.py)）。DeepEP 在 [token_dispatcher/deepep.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/moe/token_dispatcher/deepep.py) 和 deepep_v2.py。
 
@@ -316,7 +316,7 @@ V4.1 的两侧重放在 SGLang 里也是两个文件：[encoder_swa_replay.py](h
 
 回到第 1 章的计数：SGLang 在 V4（127）、V4.1（100）、indexer（72）、重放（53）、DSpark（50）、mHC（14）上提交更多；vLLM 在 MLA（60）、DeepGEMM（21）、MTP（25）上更多。indexer 的 72 里有不少是 HiSparse / NSA 的通用改动，不全是 DeepSeek。比提交数更能说明差异的是接入方式：vLLM 用分叉 + cmake 源码编译，换 kernel 版本要发 PR 改 commit pin，一个月三次；SGLang 用自己的 wheel，换版本是改 pyproject 里的版本号，但 wheel 怎么从上游构建不在主仓库里。EPLB 上，vLLM 改写并加了减少迁移的一步，SGLang 原样复制并加了别的变体。
 
-# 第 3 章 源码：DeepSeek 相关代码在 0d6f92a 的位置
+## 第 3 章 源码：DeepSeek 相关代码在 0d6f92a 的位置
 
 按第 2 章的顺序列出入口。行号都是 0d6f92a 的，和前面各章一致。DeepSeek 模型本体在 `vllm/models/deepseek_v32/`、`deepseek_v4/`、`deepseek_v41/`，不在 `model_executor/models/`；后者只剩 V2 / V3 / R1 共用的 deepseek_v2.py 和 MTP 草稿头：
 
@@ -362,9 +362,9 @@ V4.1 的两侧重放在 SGLang 里也是两个文件：[encoder_swa_replay.py](h
 
 SGLang 一侧的对应文件：[eplb_algorithms/deepseek.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/eplb/eplb_algorithms/deepseek.py)、[two_batch_overlap.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/batch_overlap/two_batch_overlap.py)、[encoder_swa_replay.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/model_executor/encoder_swa_replay.py)、[decoder_swa_bounded_replay.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_common/decoder_swa_bounded_replay.py)、[adaptive_spec_params.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/speculative/adaptive_spec_params.py)、[layers/engram.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/engram.py)、[flashmla_backend.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/flashmla_backend.py)。读的时候拿同一个问题去对：重放的窗口长度从哪里来，EPLB 迁移时怎么保留旧槽位，自适应调的是步数还是位置。
 
-# 第 4 章 实验：逐个关组件，量出各自的份额
+## 第 4 章 实验：逐个关组件，量出各自的份额
 
-## 4.1 离线复现正文数字
+### 4.1 离线复现正文数字
 
 [22-deepseek-impact](../22-deepseek-impact) 不需要 GPU，先把正文里的数字跑出来，再改参数看趋势：
 
@@ -386,7 +386,7 @@ python3 ds_impact.py --grep "deep_?gemm|mega ?moe"
 
 eplb 场景的单测把 vLLM 单测里两层的 phy2log 逐位钉住，换了算法实现先失败；replay 场景对新 token 数扫一遍，能看到 128 个新 token 时一点不省（新 token 全在窗口里），512 时就省 35.6%。
 
-## 4.2 在线：逐项关组件
+### 4.2 在线：逐项关组件
 
 有 GPU 时，用 #61339[[63]](https://github.com/vllm-project/vllm/pull/61339) 的 `vllm bench forward` 量固定形状的 forward，避开调度和网络噪声；再用 `vllm bench serve` 量端到端。每次只动一个开关，其余保持 recipe 默认：
 
@@ -408,13 +408,13 @@ vllm serve ... --no-swa-bounded-replay
 
 读结果时注意两点。第一，有些组合会被配置检查直接拒绝或静默关掉：V4.1 的 Engram 层不接受 DBO，会直接 ValueError；有界重放在 V1 runner 和 ROCm 上只打一条 warning 然后退回，日志不看就以为开着。第二，EPLB 的收益要等第一次重排之后才出现（默认每 3000 步），短压测看不到；看 `balancedness` 日志比看吞吐更直接。
 
-## 4.3 V4.1 的两个 A/B
+### 4.3 V4.1 的两个 A/B
 
 **有界重放**。造一批共享 32K 前缀、新 token 分别为 512、2048、8192 的请求，开关 `--swa-bounded-replay` 各跑一遍。按 4.1 的上限，512 新 token 时 decoder 侧最多省 35.6%，8192 时 46.8%；博客在 DEP2 上测到 prefill 计算省 30–40%，TTFT 降约 30%[[47]](https://vllm.ai/blog/2026-10-07-deepseek-v41-flash)。如果关和开几乎一样，先查是不是被门槛关掉了。
 
 **自适应验证**。在 SM100 上开 DSpark，`--speculative-config '{"method":"dspark","num_speculative_tokens":5,"enable_adaptive_verification":true}'` 对比 false。低并发时验证几乎免费，两者差不多；高并发时验证成本接近算力瓶颈，自适应的收益才出来，这和 adaptive 场景里拐点越早 B 越小是同一件事。
 
-## 4.4 和 DeepInfer 对齐
+### 4.4 和 DeepInfer 对齐
 
 要和 DeepInfer 的公布值比，先把下面几项对齐，否则差异说明不了引擎：
 
@@ -430,9 +430,9 @@ vllm serve ... --no-swa-bounded-replay
 
 decode 是能对齐的：上下文、nextn、batch 大小一致时，博客测到 6% 以内。prefill 至少要对齐并行方式和冗余专家数；重放 140 和 128 的差别对 prefill 计算量影响很小（每请求差 12 个 token×层数），但对齐了才能排除。
 
-# 第 5 章：坑与看法
+## 第 5 章：坑与看法
 
-## 5.1 踩过的坑
+### 5.1 踩过的坑
 
 **开关开着，功能没开**。有界重放默认 True，但不是 Model Runner V2、PCP 下没开前缀缓存、ROCm 上 encoder 侧，这三种情况 [deepseek_v41/attention.py 539](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/models/deepseek_v41/attention.py#L539) 都只打一条 `warning_once` 就退回“SWA 参与前缀缓存”。启动成功，命中率也正常，只是命中以后 TTFT 降不下来。decoder 侧的门槛更隐蔽：PP 切在 cut 之后、开了微批、cut 之后有 Engram 层，都直接不重放。压测前在启动日志里 grep 一下 replay 相关的 warning，比看 TTFT 曲线猜快得多。
 
@@ -452,7 +452,7 @@ decode 是能对齐的：上下文、nextn、batch 大小一致时，博客测�
 
 **和 DeepInfer 比数字前先对配置**。第 4.4 节那张表里任何一项不一致，差异都说明不了引擎。最常见的错是拿 DeepInfer 的 prefill 曲线（EP4DP4、32 冗余）和自己的 DEP2 比，然后得出“vLLM 快或慢 X 倍”。博客自己都说了不能这样读。
 
-## 5.2 我们的看法
+### 5.2 我们的看法
 
 第一，分叉加 commit pin 和自打 wheel 是同一个问题的两种答案。vLLM 把 DeepGEMM、FlashMLA、DeepSelect 分叉到 vllm-project 名下，cmake 按 commit 拉源码编，差异写在 cmake 注释里，谁都能看到分叉相对上游多了什么；代价是每次升级都要一个 PR，这个月 DeepGEMM 动了三次，而且主仓库的 CI 要扛这些 kernel 的编译时间。SGLang 用 sgl-deep-gemm、sgl-deep-ep 这类 wheel，主仓库只改版本号，CI 轻得多；代价是 wheel 从哪个上游 commit、打了哪些补丁构建，在主仓库里看不到。vLLM 要覆盖 SM120、ROCm、XPU 和几十个非 DeepSeek 模型，分叉的可见性更重要；SGLang 更贴 DeepSeek 的硬件和模型，wheel 的轻量更划算。两边的选择都和各自的覆盖面一致。
 
@@ -462,7 +462,7 @@ decode 是能对齐的：上下文、nextn、batch 大小一致时，博客测�
 
 第四，规模上去以后，瓶颈从 kernel 移到了 CPU。第 2.8 节里 DEP32 比 DEP16 慢、修复它的 PR 没有一个是 DeepSeek 的组件：NIXL push、递归倍增 all-reduce、KV 加载准入限流。DeepSeek 把 kernel 和通信库都开源了，但它的线上系统怎么做调度、怎么做 DP 同步，开源物里没有，DeepInfer 也没有（它没有 PD 和 DP 负载均衡）。这部分是 vLLM 自己要补的，也是在线引擎和 DeepInfer 这类离线上界之间差距最大的地方。DeepSeek 开源改写的是 vLLM 的 kernel 层和 KV 层；服务层的账，还得 vLLM 自己算。
 
-# 第 6 章：部署 DeepSeek 模型前的核对清单
+## 第 6 章：部署 DeepSeek 模型前的核对清单
 
 ![上线 DeepSeek 模型前：按组件逐条核对](assets/22-deepseek-impact/fig-11.svg)
 
@@ -479,7 +479,7 @@ decode 是能对齐的：上下文、nextn、batch 大小一致时，博客测�
 > - 大 EP（DEP16 以上）：先看每步 CPU 时间和 DP 同步，再看 kernel；PD 部署用 push 模式的 KV 传输。
 > - 和 DeepInfer 对比：上下文、nextn、并行方式、冗余专家数、重放长度、硬件六项全部对齐后再比。
 
-## 学到的
+### 学到的
 
 这一篇我们换了一种读源码的切法：不按模块，按来源。拿一个外部仓库（FlashMLA、DeepEP、DeepGEMM、EPLB……）当线索，在 vLLM 里找三样东西：它从哪里进来（cmake 分叉、脚本 pin、还是改写成 Python），挂在哪个开关上、默认值是什么，以及开关不满足条件时去了哪里。第三样最容易漏，也最有用，因为线上的大部分“没效果”都是条件不满足时的静默回退，而这些回退只写在代码里。
 
@@ -487,7 +487,7 @@ decode 是能对齐的：上下文、nextn、batch 大小一致时，博客测�
 
 回到导读里的第一句：DeepSeek 和 vLLM 是双向同源。DeepSeek 拿 vLLM 起家，再把 kernel 和算法抽成独立库还回来；vLLM 接住这些库，又为每一代模型改写 KV cache，自己补上服务层。DeepInfer 是这个循环的最新一环。下一次 DeepSeek 发新模型时，按第 1 章的开关表和第 6 章的清单走一遍，基本就能知道 vLLM 又改了哪几层。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
 

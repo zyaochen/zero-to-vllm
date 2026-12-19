@@ -6,9 +6,9 @@
 >
 > **代码**：[15-pd-disagg](../15-pd-disagg)。sim_pd.py 有 9 个场景：每 token KV 与各链路传输时间、同机 DP=2 与 1P1D 的 ITL 和 TTFT、按 DistServe 口径的 goodput、五种负载下的 P:D 配比、pull 与 push 的关键路径、租约与旧硬超时的对比、逐行移植的调度器判定、异构 TP 映射、SGLang 的准入公式与超时。20 个单测钉住每 token KV 与拆分指南一致、D 侧整段读与本地前缀只读差额、双向阈值 64 的边界、收齐回退 1 个 token、四种 backoff、`request_finished` 的五个分支、D 挂掉后最晚释放时间、四种 TP 映射、SGLang 准入公式。pd_matrix.md 是源码行号表，serve_pd_nixl.sh 是同机基线、pull、push、双向、短租约五种起法加 SGLang 对照。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## PD 传输不能遗漏 GDN
+### PD 传输不能遗漏 GDN
 
 P 到 D 的交接必须明确两类注意力资源以及状态对应的 token 边界。比较时两侧必须使用同一 checkpoint revision、tokenizer、精度和兼容布局，不能将旧 Qwen2.5 纯 KV 配置直接迁入双模型。
 
@@ -27,17 +27,17 @@ P 到 D 的交接必须明确两类注意力资源以及状态对应的 token �
 9. **P:D 配比由输入输出比决定**。Qwen3-32B 在 H100 TP2 上，对话负载约 3:1，30K 输入 150 输出的 agent 负载要 10:1；有 80% 前缀命中时又回到 2.6:1。DeepSeek-V4.1-Flash 在 GB300 上用的是 8P1D 和 7P1D。
 10. **SGLang 是 P 写 D，并且 D 准入时预留未来 token**。proxy 同时发 P、D，用 bootstrap room 配对；D 每请求按 prompt + min(max_new, 4096) 预留，同一个池能进的请求比 vLLM 少 6%–23%，换来 decode 中途少抢占。超时也不同：SGLang P 等 D 300 s、D 等 KV 300 s；vLLM 是 30 s 租约，D 侧不设超时。
 
-# 第 1 章 KV 账：P 要交给 D 多少字节
+## 第 1 章 KV 账：P 要交给 D 多少字节
 
 ![P 算完要把整段 KV 交给 D：70B 一个 32K 请求 10 GiB，400G 网卡也要 215 ms](assets/15-pd-disagg/fig-01.svg)
 
-## 1.1 拆分动因
+### 1.1 拆分动因
 
 prefill 和 decode 是两种完全不同的负载。prefill 一次读完整个 prompt，算力受限，决定 TTFT；decode 每步一个 token，卡在读权重和读 KV 的显存带宽上，决定 ITL。VLLM-06 讲过，chunked prefill 把长 prompt 切成块，和 decode 拼在同一批里跑，这样吞吐好看了，但每一个带 prefill chunk 的步都比纯 decode 步慢一个量级，同一批里的 decode 请求全部跟着等[[1]](https://arxiv.org/abs/2403.02310)。DistServe 把这个现象叫 prefill-decode 干扰，主张把两种阶段放到不同 GPU 上，各自选并行方式和资源，用 goodput（同时满足 TTFT 和 TPOT SLO 的请求率）衡量[[2]](https://arxiv.org/abs/2401.09670)。Splitwise 从功耗和成本角度得出同样的结论：prompt 阶段用算力强的卡，token 阶段换成更便宜、算力弱的卡也不怎么掉性能[[3]](https://arxiv.org/abs/2311.18677)。Mooncake 是 Kimi 的线上系统，P、D 分池，中间是一个跨 CPU 内存和 SSD 的 KV 池[[4]](https://arxiv.org/abs/2407.00079)。
 
 拆开以后多出一件事：P 算出的整段 KV 要搬到 D，D 才能开始 decode。这次搬运落在每个请求的 TTFT 上，没法摊薄。所以第一本账是体积。
 
-## 1.2 每 token 多少字节
+### 1.2 每 token 多少字节
 
 BF16 下每 token KV = 2（K、V）× 层数 × KV 头数 × head_dim × 2 字节。MLA（DeepSeek-V3）每层只存一份 512 + 64 维的 latent。
 
@@ -55,7 +55,7 @@ BF16 下每 token KV = 2（K、V）× 层数 × KV 头数 × head_dim × 2 字�
 
 vLLM 拆分指南给了两个数：Qwen2.5-7B 每 token 56 KiB，8K prompt 约 470 MB；Llama-3.1-70B 每 token 320 KiB，10K token 约 3 GB，400 Gb/s 线速约 65 ms[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)。模拟器的账和这两个数对得上，单测 `test_kv_per_token_matches_guide` 钉住了。
 
-## 1.3 各条链路上要搬多久
+### 1.3 各条链路上要搬多久
 
 ```text
 == 一个请求在各种链路上要搬多久（整段、单流、线速，不含握手和排队）
@@ -70,7 +70,7 @@ vLLM 拆分指南给了两个数：Qwen2.5-7B 每 token 56 KiB，8K prompt 约 4
 
 这是单流线速，不含握手、排队和完成通知。读这张表有两点要注意。第一，同一台机器上没有 P2P 的两张卡（PCIe 交换机不支持，`nvidia-smi topo -p2p r` 显示 NS）只能经主机内存中转，8K 的 Qwen2.5-7B 按 12 GB/s 算也只要 39 ms。拆分指南实测 1.3 s，指南自己的解释是“Bandwidth alone doesn't explain 1.3 s”，大部分时间花在拷贝以外，其中一项是 D 只在两次前向之间轮询传输是否完成[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)。第二，70B、32K 的请求在 400 Gb/s 单网卡上要 215 ms，已经和一次 decode 步的数十倍相当；跨机部署要么多网卡并发，要么靠 TP 把 KV 切开、每个 rank 用自己的网卡。
 
-## 1.4 按 TP 切开以后
+### 1.4 按 TP 切开以后
 
 ```text
 == 按 TP 切开以后：每个 rank 搬自己那份，描述符按"层 × K/V × 块"算
@@ -96,11 +96,11 @@ NIXL 是 NVIDIA 为推理写的点对点传输库，下面接 UCX、LIBFABRIC（
 | `kv_load_failure_policy` | `fail` | D 读失败时报错；`recompute` 把失败的块重算 |
 | `VLLM_NIXL_SIDE_CHANNEL_PORT` | 5600 | 握手用的 ZMQ 端口，每个 DP rank 在此基础上加 dp_rank；同机两实例必须错开 |
 
-# 第 2 章 干扰：同机的 ITL 尾巴从哪来
+## 第 2 章 干扰：同机的 ITL 尾巴从哪来
 
 ![同机的 ITL 尾巴来自混进来的 prefill chunk：p99 从 22 ms 涨到 207 ms](assets/15-pd-disagg/fig-02.svg)
 
-## 2.1 复现拆分指南的实验
+### 2.1 复现拆分指南的实验
 
 拆分指南的实验是一台两卡 L40S（48 GB，PCIe，无 NVLink），Qwen2.5-7B-Instruct，约 8K 输入、256 输出，每个速率 100 个 Poisson 请求，关掉前缀缓存。同机用 `vllm serve --data-parallel-size 2`，P/D 用 NixlConnector 的 1P1D[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)。模拟器按同样的设置跑：每步时间 = max(算力时间, 读权重 + 读 KV 时间) + 3 ms 固定开销，L40S 按 362 TFLOP/s、864 GB/s、MFU 0.5。同机两个实例轮询分发，chunked prefill 预算 2048。1P1D 的 P 只做 prefill，算完加上传输时间交给 D。
 
@@ -122,7 +122,7 @@ NIXL 是 NVIDIA 为推理写的点对点传输库，下面接 UCX、LIBFABRIC（
   2 req/s 时单个 P 每秒要算 2 × 8k token，超过一张 L40S 的 prefill 能力，P 排队，TTFT 一路涨：1P1D 在这里该改成 2P1D或回到同机。
 ```
 
-## 2.2 读法
+### 2.2 读法
 
 ITL 中位数两边差不多，21–25 ms，大部分步是纯 decode。差别全在尾巴：同机 0.4 req/s 时 p99 已经 189 ms，也就是说每 100 步里至少有 1 步混进了一个 2048 token 的 prefill chunk，这一步 208 ms，batch 里的每个 decode 请求都吃到一次。8K prompt 要切成 4 个 chunk，每个新请求到来都会制造 4 个这样的步。拆分指南实测从 23 ms 升至 169 ms 再到 263 ms，模拟的 22 ms、189 ms、207 ms 在量级和拐点上一致；2 req/s 时实测更高，是因为真实系统里 prefill chunk 还会和更大的 decode batch 叠在一起。
 
@@ -130,15 +130,15 @@ ITL 中位数两边差不多，21–25 ms，大部分步是纯 decode。差别�
 
 最后一行是另一回事。2 req/s 时一个 P 每秒要算 16K token 的 prefill，超过一张 L40S 的能力，P 开始排队，TTFT 涨到十几秒。这时同机两张卡都在做 prefill，反而能撑住。1P1D 不是越拆越好，P 和 D 的数量要按负载配（第 8 章）。
 
-## 2.3 不拆分时的尾延迟缓解及其代价
+### 2.3 不拆分时的尾延迟缓解及其代价
 
 能缓解，但要付代价。把 `--max-num-batched-tokens` 调小，每个 chunk 变短，混进 decode 的那一步就没那么慢，但 prefill 要分更多步，TTFT 变长，GPU 利用率也降。Sarathi-Serve 给出的就是这个权衡：chunk 大小要按 TPOT SLO 选[[1]](https://arxiv.org/abs/2403.02310)。拆分指南的说法是“the right chunk size depends on the traffic, so you end up retuning it”[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)。VLLM-17 会给 chunk 预算的调参方法。DCP（VLLM-11）解决的是长上下文 decode 的显存，和这里的干扰不是一回事。
 
-# 第 3 章 Goodput：传输修好之前，拆了也白拆
+## 第 3 章 Goodput：传输修好之前，拆了也白拆
 
 ![按 goodput 算，传输修好的 1P1D 在 0.8 req/s 还有 90% 达标，同机只到 0.1](assets/15-pd-disagg/fig-03.svg)
 
-## 3.1 两条 SLO 一起算
+### 3.1 两条 SLO 一起算
 
 DistServe 的 goodput 口径是：一个请求同时满足 TTFT 和 TPOT 两条 SLO 才算数，系统的 goodput 是这种请求的最大速率[[2]](https://arxiv.org/abs/2401.09670)。下面取 TTFT ≤ 2 s，并且请求内 p99 ITL ≤ 50 ms。
 
@@ -164,7 +164,7 @@ DistServe 的 goodput 口径是：一个请求同时满足 TTFT 和 TPOT 两条 
 
 这就是拆分指南把“check the transfer before you benchmark anything else”放在最前面的原因[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)。它给的检查步骤是：同机先看 `nvidia-smi topo -p2p r` 在 P、D 两张卡之间是否 OK；然后一次发一个长 prompt，读 D 日志里的 `KV Transfer metrics` 那一行，`Avg xfer time` 在几百毫秒就先修传输。
 
-## 3.2 业界的数
+### 3.2 业界的数
 
 | 来源 | 设置 | 结果 |
 |-|-|-|
@@ -175,11 +175,11 @@ DistServe 的 goodput 口径是：一个请求同时满足 TTFT 和 TPOT 两条 
 
 拆分指南最后给了一张决策表，归纳成三句话：production 负载下 ITL p99 不达标，拆。TTFT 是硬约束或传输慢，先别拆。低速率、突发或者对延迟不敏感的负载，留在同机[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)。
 
-# 第 4 章 生命周期：一个请求在 P、D 上各走哪几步
+## 第 4 章 生命周期：一个请求在 P、D 上各走哪几步
 
 ![pull 模式里 D 才是发起方：P 先算完、把块坐标交给 proxy，D 再整段读走](assets/15-pd-disagg/fig-04.svg)
 
-## 4.1 pull 模式的八步
+### 4.1 pull 模式的八步
 
 pull 是 NixlConnector 的默认模式。最简单的 proxy 是 vLLM 测试目录里的 `toy_proxy_server.py`，流程是串行的：先发 P，P 返回后再发 D[[8]](https://docs.vllm.ai/en/latest/features/nixl_connector_usage/)。下面的步骤由模拟器逐行移植调度器的判定函数得到。
 
@@ -210,7 +210,7 @@ pull 是 NixlConnector 的默认模式。最简单的 proxy 是 vLLM 测试目�
 
 D 上有本地前缀命中时只读差额（第 5 行输出）。这在多轮对话里有用：D 自己的前缀缓存里还留着上一轮的 prompt，P 那边就算重新算了一遍，D 也只读新增的部分。
 
-## 4.2 backoff：P 什么时候要少算几个 token
+### 4.2 backoff：P 什么时候要少算几个 token
 
 ```text
 == backoff：哪些模型 P 要少算尾巴
@@ -222,7 +222,7 @@ D 上有本地前缀命中时只读差额（第 5 行输出）。这在多轮对
 
 [base_scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py) 385–409 行：`_prefill_backoff = max(1 if (mamba 或 bounded_replay) else 0, lookahead − 1)`，411–436 行 `_truncate_request_for_prefill` 让 P 只算前 prompt − backoff 个 token。原因各不相同。Mamba 的状态是递推的，D 要从最后一个 token 继续，必须拿到“算到倒数第二个 token 为止”的状态，再自己算最后一个。DeepSeek-V4.1 的 SWA bounded replay 同理。多模块 MTP 每步要往前看 lookahead 个位置，D 需要自己重算最后 lookahead − 1 个 token 来产生草稿。普通 Transformer 的 backoff 是 0。
 
-## 4.3 双向传输：第二轮让 P 从 D 读
+### 4.3 双向传输：第二轮让 P 从 D 读
 
 多轮对话的第二轮，prompt 包含第一轮的 prompt 和回复。P 如果关了前缀缓存、被淘汰了，或者 router 换了一个 P，就得重算整段。可是 D 上正好留着这段 KV：第一轮的 prompt 是从 P 读来的，回复是 D 自己算的。AWS 的双向传输就是让 P 反过来从 D 读[[9]](https://vllm.ai/blog/2026-10-12-bidirectional-kvxfer-multiturn-agentic-workload)。
 
@@ -246,11 +246,11 @@ D 上有本地前缀命中时只读差额（第 5 行输出）。这在多轮对
 
 实验是 P5en + EFA 的 1P1D，P 侧关掉前缀缓存来模拟“P 已经淘汰或者 router 换了 P”[[9]](https://vllm.ai/blog/2026-10-12-bidirectional-kvxfer-multiturn-agentic-workload)。GLM-5 收益更大，是因为它的 prefill 每 token 更贵，而 KV 相对小。博客也提醒了局限：D 侧的 TTL 是固定的、不续期，要按轮间间隔调；下一步计划是把心跳租约扩展到 D 侧。serve_pd_nixl.sh 的 bidir\_\* 子命令和 `disagg_proxy_multiturn.py` 可以复现这个流程，proxy 按请求体顶层的 `conversation_id` 记住 D 返回的参数。
 
-# 第 5 章 push 与 pull：谁发起传输
+## 第 5 章 push 与 pull：谁发起传输
 
 ![push 把"等 P 回来再找 D"挪出关键路径：16K、8 QPS 时 TTFT 1,744 → 540 ms](assets/15-pd-disagg/fig-05.svg)
 
-## 5.1 关键路径上差了什么
+### 5.1 关键路径上差了什么
 
 ```text
 == 关键路径：Qwen3-32B，P、D 各一台 8×H200（TP8），16k prompt，每 rank 两张 200 Gb/s EFA
@@ -270,7 +270,7 @@ pull 的问题在 prefill 之后那几步。P 算完要把坐标交回 proxy，p
 
 源码：[push_scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py) 128–205 行在 D 侧把块和 P 的坐标打成 PUSH_REG，`remote_block_ids=()`、`do_remote_prefill=False`；[push_worker.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py) 317 / 337 行是 P 收登记和 D 发登记；153 行起一个 `nixl-push-writer` 后台线程，253 行的循环把相邻块合并成大区域再发 WRITE。P 的主循环把块交给这个线程就回去跑模型，不在关键路径上准备描述符。
 
-## 5.2 push 模式降低 TPOT 的原因
+### 5.2 push 模式降低 TPOT 的原因
 
 push 博客的另一个结论是 TPOT 降了 30%。原因是 pull 在 D 的 engine 线程上同步准备描述符，这段时间 D 的 decode 停着[[10]](https://vllm.ai/blog/2026-10-14-nixl-push-connector)。博客没有给每描述符的成本，模拟器用“8 QPS × 16K 时 pull TPOT 10.4 ms、push 7 ms”这一个点反推，得到每描述符约 312 ns。这个数只用来看量级和走向：
 
@@ -304,15 +304,15 @@ push 博客的另一个结论是 TPOT 降了 30%。原因是 pull 在 D 的 engi
 
 博客实测（Qwen3-32B，P5en 8×H200 + EFA，1P1D，128 输出，D 关前缀缓存，vLLM 0.29.0 + NIXL 1.4.1）：轻载短 prompt 两者几乎一样，TPOT 都在 5.6–5.8 ms；16K、8 QPS 时 pull 的 TTFT 约 1,744 ms，push 约 540 ms，约 3 倍[[10]](https://vllm.ai/blog/2026-10-14-nixl-push-connector)。博客自己也写了代价：“Pull mode allows the router to select a decode instance after prefill completes”，push 放弃了这一点。D 的 KV 池紧张、负载波动大的部署，pull 的晚绑定更安全。
 
-# 第 6 章 租约：P 上的块什么时候能放
+## 第 6 章 租约：P 上的块什么时候能放
 
 ![租约把"D 挂了 P 白占 8 分钟"缩成最多 30 秒：心跳在，块就一直留着](assets/15-pd-disagg/fig-06.svg)
 
-## 6.1 旧设计的问题
+### 6.1 旧设计的问题
 
 pull 模式下，P 算完的块要一直留到 D 读完。D 可能排队很久才读，也可能根本不来（D 挂了、proxy 没发、请求被取消）。旧设计用一个硬超时 `VLLM_NIXL_ABORT_REQUEST_TIMEOUT`，480 s，设计文档的原话是“up to 8 minutes”[[12]](https://docs.vllm.ai/en/latest/design/nixl_kv_cache_lease/)。D 挂了，P 上一批块就白占 8 分钟；调小了，D 排队一长又会被误放，读到别的请求写进去的数据。
 
-## 6.2 租约加心跳
+### 6.2 租约加心跳
 
 新设计：P 给延迟释放的块一个初始租约 `kv_lease_duration`，默认 30 s（[base_scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py) 82–88 行）。D 在请求进入调度器的那一刻（`on_new_request`，202–241 行）登记心跳，不等实际开始读；每 `lease // 6` = 5 s 发一次，按远端 engine 聚合成一个 NIXL 通知 `HB:req_id,...`。P 收到后把每个请求的到期时间置为 max(旧, now + lease × 2 // 3)，也就是 20 s（[base_worker.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py) 643–647、3412–3430 行）。到期的块由 3384–3410 行 `_reap_expired_send_leases` 回收，打印 “Releasing expired KV blocks”[[12]](https://docs.vllm.ai/en/latest/design/nixl_kv_cache_lease/)。
 
@@ -345,11 +345,11 @@ pull 模式下，P 算完的块要一直留到 D 读完。D 可能排队很久�
 | “Potentially invalid KV blocks”（D） | 同上，D 侧的告警；看到它要把 `kv_lease_duration` 调大或查 D 的排队 |
 | `vllm:nixl_num_failed_transfers` / `_failed_notifications` | 传输或通知失败；配合 `kv_load_failure_policy` 决定报错还是重算 |
 
-# 第 7 章 异构 TP：P、D 并行度不同时的头映射
+## 第 7 章 异构 TP：P、D 并行度不同时的头映射
 
 ![P、D 的 TP 可以不一样：D 少就一 rank 读多个，D 多就读同一 rank 的半个头组](assets/15-pd-disagg/fig-07.svg)
 
-## 7.1 异构并行的原因
+### 7.1 异构并行的原因
 
 DistServe 的核心论点之一是 P、D 应各自选并行方式[[2]](https://arxiv.org/abs/2401.09670)：prefill 算力受限，TP 大一点能缩短 TTFT；decode 带宽受限，TP 小、副本多更省。最常见的是 P 用 TP8 压 TTFT，D 用 TP4 或 TP2 多开副本。这样 D 的一个 rank 存的 KV 头是 P 的几个 rank 的合集，传输就不是一对一了。
 
@@ -368,7 +368,7 @@ DistServe 的核心论点之一是 P、D 应各自选并行方式[[2]](https://a
   SGLang：异构 TP 推荐开 staging buffer，文档给的提升是 2–5 倍
 ```
 
-## 7.2 三种情况
+### 7.2 三种情况
 
 [tp_mapping.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/tp_mapping.py) 84–128 行 `compute_tp_mapping`：
 
@@ -384,11 +384,11 @@ D TP 大于 P TP 时，D 要从 P 的一个块里只读一部分头。这要求�
 
 SGLang 对异构 TP 的默认做法是按 token × 头切片逐段传。Mooncake 后端可以开 GPU staging buffer，P 侧先把头切片聚成连续缓冲再大块 RDMA，D 侧再散开，文档给的高并发提升是 2–5 倍，和同构 TP 相差约 5%。MLA 模型不要开[[13]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/pd_disaggregation.mdx)。
 
-# 第 8 章 配比与路由：P、D 各要几台，请求发给谁
+## 第 8 章 配比与路由：P、D 各要几台，请求发给谁
 
 ![P:D 配比由输入输出比决定：agent 长输入短输出要 10 个 P 配 1 个 D](assets/15-pd-disagg/fig-08.svg)
 
-## 8.1 P:D 配比
+### 8.1 P:D 配比
 
 P 的吞吐按“每秒能做多少个请求的 prefill”算，取决于输入长度；D 的吞吐按“能同时 decode 多少个请求”算，受 ITL SLO 和 KV 池两个约束，再乘以输出长度决定一个请求在 D 上停多久。两者一比就是配比。Splitwise 和 DistServe 都把配比当成部署时要按负载求的量[[3]](https://arxiv.org/abs/2311.18677)[[2]](https://arxiv.org/abs/2401.09670)。
 
@@ -409,7 +409,7 @@ P 的吞吐按“每秒能做多少个请求的 prefill”算，取决于输入�
 
 业界的配置印证了这个方向。DeepSeek-V4.1-Flash 博客在 GB300 NVL72 上用了 8P1D（并发 3,072）和 7P1D（并发 4,800）[[14]](https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep)。
 
-## 8.2 路由
+### 8.2 路由
 
 toy proxy 只做轮询，生产环境需要一个知道 P/D 角色和负载的路由层。vLLM Router 是 Rust 写的轻量负载均衡器，策略有一致性哈希（按会话 ID 粘到同一个副本，最大化 KV 复用）、Power of Two、轮询和随机，并原生支持 P/D 两池[[15]](https://vllm.ai/blog/2025-12-13-vllm-router-release)。博客的测试：Llama-3.1-8B 8P/8D 时吞吐比 llm-d 高 25%，比 K8s 原生负载均衡高 100%；DeepSeek-V3 1P（TP8）+ 1D（TP8）时和 llm-d 接近[[15]](https://vllm.ai/blog/2025-12-13-vllm-router-release)。llm-d 用 vLLM 原生的 remote prefill/decode 和 NIXL，由它的 EPP 调度器选 P、D 端点并编排 KV 交接[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)[[7]](https://github.com/llm-d/llm-d)。拆分指南明确说 toy proxy “fine for development but not for production”，K8s 上从 llm-d 或 Dynamo 开始[[5]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)。
 
@@ -421,11 +421,11 @@ toy proxy 只做轮询，生产环境需要一个知道 P/D 角色和负载的�
 | 记住 D 返回的元数据 | 双向传输要按 `conversation_id` 把 D 的块坐标带给下一轮的 P |
 | 传递 `kv_transfer_params` | P 的响应里的块坐标要原样交给 D |
 
-# 第 9 章 SGLang 对照：P 写 D，D 先预留
+## 第 9 章 SGLang 对照：P 写 D，D 先预留
 
 ![SGLang 是 P 写 D、D 预留未来 token；vLLM 默认 D 读 P、只分已有 token](assets/15-pd-disagg/fig-09.svg)
 
-## 9.1 配对与方向
+### 9.1 配对与方向
 
 SGLang 用 `--disaggregation-mode prefill / decode` 打开 PD 分离，传输后端 `--disaggregation-transfer-backend` 默认 mooncake，也可以选 nixl[[16]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/disagg.py)[[13]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/pd_disaggregation.mdx)。它的流程和 vLLM pull 有三处不同。第一，proxy 同时发 P 和 D：mini_lb 的 `select_pair`（103–111 行）随机选一对，176 行 `asyncio.gather` 一起发[[17]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-model-gateway/bindings/python/src/sglang_router/mini_lb.py)。第二，配对靠 bootstrap：proxy 给请求生成 `bootstrap_host / port / room`，room 是一个随机 64 位整数，D 拿它去 P 的 bootstrap server（默认端口 8998）找到同一个请求；P 开 DP 时 D 去 `room % dp_size` 那个 rank（[decode.py](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/decode.py) 898 行）。第三，方向是 P 写 D：D 先分配好 KV 槽位，把 `kv_indices` 发给 P，P 算完直接写过去。这更像 vLLM 的 push 模式。
 
@@ -436,7 +436,7 @@ SGLang 用 `--disaggregation-mode prefill / decode` 打开 PD 分离，传输后
   方向：SGLang 的 Mooncake / NIXL 后端都是 P 往 D 写（D 先把自己的 kv_indices 发给 P）；vLLM pull 是 D 读，push 是 P 写
 ```
 
-## 9.2 D 侧准入
+### 9.2 D 侧准入
 
 vLLM 的 D 按已有 token 分配，不为后面的 decode 留位置，和同机的调度器一样，KV 不够时抢占。SGLang 的 `DecodePreallocQueue`（decode.py 390 行）在准入时预留：511–520 行要求的空间是 max(已分配 + 512, prompt − 前缀 + min(max_new, 4096) − 可回收)[[18]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/decode.py)。
 
@@ -456,7 +456,7 @@ vLLM 的 D 按已有 token 分配，不为后面的 decode 留位置，和同机
 
 SGLang 还有一个 `--disaggregation-decode-allocation-policy`：默认 `early`，D 在 prefill 完成前就预留槽位；`prefill_complete` 让 P 先算完再通知 D 分配，适合长 prefill 和活跃 decode 争 KV 的情况，代价是 P 留块更久，而且只支持部分后端，不能和 staging buffer、decode radix cache 等功能一起用[[13]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/pd_disaggregation.mdx)。这和 vLLM push / pull 的取舍是同一件事：D 早绑定省关键路径，晚绑定省 D 的显存。
 
-## 9.3 超时与探活
+### 9.3 超时与探活
 
 ```text
 == 超时与健康检查
@@ -483,11 +483,11 @@ SGLang 的几个超时都在 environ.py：`SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEO
 | 异构 TP | tp_mapping 自动，D 切得细时要 HND | 按 token × 头切片；Mooncake staging buffer |
 | 多轮复用 | `bidirectional_kv_xfer` | D 侧 radix cache 默认关，可卸到 HiCache |
 
-# 第 10 章：真机实验、指标与源码阅读顺序
+## 第 10 章：真机实验、指标与源码阅读顺序
 
 ![一台两卡机就能复现：GPU0 当 P、GPU1 当 D，proxy 在 8192，日志里找五行](assets/15-pd-disagg/fig-10.svg)
 
-## 10.1 先看哪几行日志
+### 10.1 先看哪几行日志
 
 D 每 10 秒打一行 “KV Transfer metrics:”（[metrics.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics.py) 108 行），字段有成功传输数、Avg / P90 xfer time、Avg MB per transfer、吞吐、平均描述符数、KV 过期请求数。Prometheus 侧在 [stats.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/stats.py) 188–276 行：
 
@@ -500,7 +500,7 @@ D 每 10 秒打一行 “KV Transfer metrics:”（[metrics.py](https://github.c
 | `vllm:nixl_num_failed_transfers` / `_failed_notifications` | 传输或通知失败 |
 | `vllm:nixl_num_kv_expired_reqs` / `_notifications_after_expiry` | 租约问题（第 6 章） |
 
-## 10.2 单机两卡复现
+### 10.2 单机两卡复现
 
 serve_pd_nixl.sh 默认 Qwen2.5-7B-Instruct，两卡（L40S、A100、H100 都行），需要装 NIXL（`pip install nixl`），并把 vLLM 源码克隆到 `$VLLM_SRC`（proxy 脚本在源码里）。同机两卡之间默认 `UCX_TLS=cuda_ipc,cuda_copy,tcp`，有 P2P 时走 CUDA IPC，比跨机 RDMA 快得多；要看传输成为瓶颈，设 `UCX_TLS=tcp`。
 
@@ -528,7 +528,7 @@ bash serve_pd_nixl.sh sgl_p ; bash serve_pd_nixl.sh sgl_d ; bash serve_pd_nixl.s
 
 读结果时注意四件事。第一，先单发几条看 `Avg xfer time`：8K 的 Qwen2.5-7B 有 P2P 时应在几十毫秒内，几百毫秒以上先修传输，不要急着扫速率。第二，比较同机和 1P1D 时盯 p99 ITL 和 TTFT 中位数两个数，中位 ITL 两边本来就差不多。第三，速率扫到 P 饱和以后 1P1D 的 TTFT 会突然变大，这时该加 P，传输没出问题。第四，“Transfer plan:” 在 D 首次握手后打印一次，异构 TP 时核对映射。
 
-## 10.3 读源码的顺序
+### 10.3 读源码的顺序
 
 依序阅读：config/kv_transfer.py 64–111；kv_connector/factory.py 126–130；envs.py 236–237；nixl/base_scheduler.py 82–88、168–187、202、385–436；nixl/pull_scheduler.py 34、108、191；v1/core/sched/scheduler.py 1523、3465–3514；nixl/base_worker.py 631、643、1009、1513、1134、1479、2421、2557、3384、3412；nixl/pull_worker.py 33、138、401、676；nixl/push_scheduler.py 96、128；nixl/push_worker.py 153、253、317、337；nixl/tp_mapping.py 70、84–128；nixl/stats.py 188–276；v1/metrics.py 108。设计文档两篇：docs/design/nixl_kv_cache_lease.md、nixl_kv_push_connector.md[[12]](https://docs.vllm.ai/en/latest/design/nixl_kv_cache_lease/)[[11]](https://docs.vllm.ai/en/latest/design/nixl_kv_push_connector/)。SGLang 侧依序阅读：srt/arg_groups/fields/disagg.py 59–92；srt/disaggregation/decode.py 390、511–520、898；srt/environ.py 758–770；srt/disaggregation/nixl/conn.py[[20]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/disaggregation/nixl/conn.py)；sglang_router/mini_lb.py 103、176。每一行的用途见 pd_matrix.md。
 
@@ -548,7 +548,7 @@ bash serve_pd_nixl.sh sgl_p ; bash serve_pd_nixl.sh sgl_d ; bash serve_pd_nixl.s
 
 到这里，规模部分的显存、并行和 KV 搬运都讲完了。下一篇 VLLM-16 换一个方向，讲两个改变请求本身的功能：结构化输出（xgrammar、guidance 怎么在每一步给 logits 加掩码，掩码计算怎么和前向重叠，跳跃解码怎么省步数）和多 LoRA（Punica 的 SGMV/BGMV kernel、适配器在 GPU 和 CPU 之间的换入换出、LoRA 和前缀缓存怎么共存），并对照 SGLang 的实现。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
 

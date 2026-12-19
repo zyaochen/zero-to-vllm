@@ -6,9 +6,9 @@
 >
 > **代码**：[01-first-server](../01-first-server)，包括启动脚本 serve.sh、六步冒烟测试 smoke_test.py、启动日志解析器 parse_startup_log.py，以及一份示意日志 sample_startup.log。示意日志的每一行都按主干的 logger 格式串构造，数字按 H100 + Qwen3-8B 推算，没有拷贝某一次真实启动。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## 双模型启动与旧日志分开
+### 双模型启动与旧日志分开
 
 当前通用入口用 MODEL_PROFILE=dense/moe；serve.sh 固定模型 revision，默认 localhost、8192 上下文，不自动打开工具调用或 reasoning 解析器。需要解析器时，先核对该模型聊天模板和引擎支持，再通过位置参数传入。24 GB 卡不能直接套用这两个 BF16 基座的启动配置。
 
@@ -30,13 +30,13 @@ python3 smoke_test.py
 5. **从 SGLang 迁移过来，最容易在三个口径上出错**。vLLM 的 0.92 圈的是整张卡，SGLang 的 mem_fraction_static 只圈权重和 KV。推理段字段 vLLM 叫 `reasoning`，SGLang 叫 `reasoning_content`。`/health` 在 vLLM 里只检查引擎进程是否还活着，在 SGLang 里会真实生成一个 token[[6]](https://docs.sglang.io/docs/advanced_features/server_arguments)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py)。
 6. **启动失败基本落在四类报错里，每一类对应一个不同的旋钮**。分别是：卡上空闲显存不够、权重加激活已经吃满预算、KV 装不下一条最长的请求、引擎在 600 秒内没有就绪。parse_startup_log.py 能识别这四类，并以退出码 1 结束，可以直接接进部署流水线。
 
-# 第 1 章 问题：先把版本装对
+## 第 1 章 问题：先把版本装对
 
 vLLM 的安装是三方对齐：wheel 里预编译 kernel 用的 CUDA 版本、torch 用的 CUDA 版本、驱动支持的最高 CUDA 版本。三者有一处不匹配，可能根本 import 不了，也可能顺利启动，但首启时在后台悄悄编译好几分钟。下面三种装法最后都汇到 `vllm serve`，区别在于谁替你完成这次对齐。
 
 ![装上 wheel 只完成一半：kernel 包和驱动不对齐，首启就会现场编译](assets/01-first-server/fig-01.svg)
 
-## 1.1 三种装法
+### 1.1 三种装法
 
 ```bash
 # 在配套仓库 01-first-server 目录执行；目标 GPU 需另行验证
@@ -49,13 +49,13 @@ MODEL_PROFILE=dense TP=2 bash serve.sh
 
 Docker 命令里有两个参数要单独说。`--ipc=host` 让容器使用宿主机的共享内存，TP 多进程之间靠共享内存广播调度结果，容器默认的 64 MB `/dev/shm` 不够用；多机部署的文档改用 `--shm-size=16G`，作用相同。`vllm-cache` 卷保住的是 `VLLM_CACHE_ROOT`，里面有 inductor、Triton 和 AOT 产物。不挂这个卷，每个新容器都要把第 2 章那 41 秒的编译再走一遍[[2]](https://docs.vllm.ai/en/latest/deployment/docker/)。
 
-## 1.2 download-kernels 做了什么
+### 1.2 download-kernels 做了什么
 
 这个子命令只做一件事：调用 FlashInfer 自己的 CLI，把预编译 kernel 装到本地。PyTorch 的 CUDA 版本有对应的 `flashinfer-jit-cache` wheel 时就下载它；没有时退回只装 `flashinfer-cubin`，CUDA 低于 12.9 的 torch 走的就是这条路[[1]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)（[download_kernels.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/cli/download_kernels.py)）。命令执行时会临时设置 `FLASHINFER_DISABLE_VERSION_CHECK=1`，原因是 FlashInfer 发现已装 kernel 的版本和自己不一致时会拒绝 import，不绕过这个检查，它的 CLI 就没法替换旧 kernel。由此得出一条运维规矩：**每次升级 vLLM 后都要重跑一次 download-kernels**，否则新版 FlashInfer 遇到旧 kernel，启动时就会直接报错。
 
 SGLang 同样把 FlashInfer 作为注意力后端之一，自己还另有一个 sgl-kernel 包，所以它面对同样的对齐问题[[8]](https://docs.sglang.io/docs/get-started/install)。两边的差别在于谁负责把 kernel 下载下来：vLLM 把这一步做成一个显式子命令交给用户，镜像构建时跑一次即可；装 SGLang 时，这部分随依赖一起安装。
 
-## 1.3 CUDA 版本：文档和代码对不上
+### 1.3 CUDA 版本：文档和代码对不上
 
 写作时，安装文档仍然写着预编译二进制和 nightly 默认使用 CUDA 12.9[[1]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)，但代码已经改了：`VLLM_MAIN_CUDA_VERSION` 的默认值是 13.0（[envs.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/envs.py)），官方 Dockerfile 也写着 `ARG CUDA_VERSION=13.0.3`（[Dockerfile](https://github.com/vllm-project/vllm/blob/0d6f92a/docker/Dockerfile)）。文档落后代码在快速迭代的项目里很常见，处理办法是不去猜，直接查：
 
@@ -69,9 +69,9 @@ python -c "import vllm; print(vllm.__version__)"
 
 > 💡 **常见误区**：把“首启慢”归咎于模型太大。先 grep 一下有没有 FlashInfer 现场编译的警告。在 Blackwell 上，这一步能比加载权重还慢，这时用 `vllm download-kernels --dry-run` 看看会装什么，比盯着进度条等有用得多。
 
-# 第 2 章 原理：启动的 90 秒里发生了什么
+## 第 2 章 原理：启动的 90 秒里发生了什么
 
-## 2.1 时间线：每一段都留下一行可以 grep 的字
+### 2.1 时间线：每一段都留下一行可以 grep 的字
 
 vLLM 的启动日志信息量很大，读的时候应该把它当成一份带时间戳的执行轨迹。下图把示意日志里的关键行放到同一条时间轴上，每一段都对应日志里可以 grep 到的一行。
 
@@ -90,7 +90,7 @@ vLLM 的启动日志信息量很大，读的时候应该把它当成一份带时
 
 有两个细节决定了你会不会读错这张表。第一，torch.compile 并没有单独的“编译阶段”，它发生在 profiling 的第一次前向里。Dynamo 把模型的字节码转成 FX 图，Inductor 按 compile range (1, 8192) 生成 Triton kernel，这个上界就是 `max_num_batched_tokens`[[10]](https://docs.vllm.ai/en/latest/design/torch_compile/)。所以编译日志排在 `Available KV cache memory` 前面，改 `--max-num-batched-tokens` 会让编译缓存失效。第二，“拉起 EngineCore”的 8 秒主要花在新进程重新 import torch 和 vLLM 上。EngineCore 是独立进程，它和 APIServer 共享不了已经 import 的模块[[11]](https://docs.vllm.ai/en/latest/design/multiprocessing/)。
 
-## 2.2 一行日志的解剖
+### 2.2 一行日志的解剖
 
 ![每行日志先告诉你是谁在说话：进程名和 pid 比消息本身更早帮你定位](assets/01-first-server/fig-03.svg)
 
@@ -98,7 +98,7 @@ vLLM 的启动日志信息量很大，读的时候应该把它当成一份带时
 
 写解析脚本时有四个坑，图里都标出来了，这里只强调其中两个。一是时间戳既没有年份，也没有毫秒，用它算阶段耗时只能精确到秒，精确值要读消息里自带的秒数。二是格式串写死在源码里，升级后行号会变，消息措辞偶尔也会变。parse_startup_log.py 在每条正则旁边都注明了格式串所在的文件，某一项变成“未找到”时，回到那个文件看一眼就行。
 
-## 2.3 显存账：KV 是减法的余数
+### 2.3 显存账：KV 是减法的余数
 
 这一节是全章的重点。很多人以为 `--gpu-memory-utilization 0.92` 的意思是把 92% 的显存给 KV，其实它圈定的是 vLLM 整个进程可以使用的上限。KV 拿到的，是这个上限扣掉其他所有开销之后剩下的部分[[12]](https://docs.vllm.ai/en/latest/configuration/conserving_memory/)。
 
@@ -118,7 +118,7 @@ GiB 换算成 token 时要用到模型结构。Qwen3-8B 有 36 层，GQA 下每�
 
 SGLang 的算法是另一个方向。它先按公式预留出激活和 CUDA Graph 的显存，剩下的按 mem_fraction_static 分给权重和 KV 池；vLLM 是先实测、后做减法[[15]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py)。实测更贴合当下的模型和参数，代价是每次启动都要多跑一次 profiling，这也是 2.1 节里那 8 秒的来源。第 4 章会讲怎样把这一步跳过去。
 
-## 2.4 进程拓扑：单卡两个进程，四卡六个
+### 2.4 进程拓扑：单卡两个进程，四卡六个
 
 ![单卡两个进程，四卡六个：TP 每多一张卡，就多一个 worker 进程](assets/01-first-server/fig-05.svg)
 
@@ -128,7 +128,7 @@ world_size 为 1 时，执行器默认是 `uni`（[uniproc_executor.py](https://
 
 > 💡 **常见误区**：服务卡住时对 APIServer 的 pid 跑 py-spy，看到它停在 `await` 上，就断定是引擎死锁了。APIServer 本来就是在 await 引擎的输出。应该先 `ps -ef | grep VLLM::` 找到 EngineCore（多卡时是 Worker_TPn）的 pid，再对那个 pid 跑 `py-spy dump`。
 
-# 第 3 章 源码走读：一条 vllm serve 经过哪些函数
+## 第 3 章 源码走读：一条 vllm serve 经过哪些函数
 
 这一章沿着第 2 章的时间线走一遍源码。每一步只关心三件事：在哪个文件、做了什么、在日志里留下了哪一行。函数名都是主干上实际存在的，可以直接 grep，行号随版本变化，这里不写。
 
@@ -155,17 +155,17 @@ vllm serve Qwen/Qwen3-8B
          └─ serve_http                        launchers/launcher.py   uvicorn + watchdog_loop
 ```
 
-## 3.1 入口分发与先绑端口
+### 3.1 入口分发与先绑端口
 
 [serve.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/cli/serve.py) 里的 `ServeSubcommand` 负责分发，一共五条路：`--grpc` 走 gRPC 服务。`--headless` 会强制把 api_server_count 设成 0，只起引擎。api_server_count 大于 1 时走 `run_multi_api_server`。DP 模式由 supervisor 管理。剩下的情况进入 `uvloop.run(run_server)`。api_server_count 的默认值等于 data_parallel_size，单卡时就是 1。
 
 `run_server` 第一件事是调用 `setup_server`（[launcher.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/launchers/launcher.py)），在拉起引擎之前就把 socket 绑定好。这个顺序来自 Issue #8204[[17]](https://github.com/vllm-project/vllm/issues/8204)：早期版本先花几分钟加载模型，最后才发现 8000 端口已经被占用。现在端口冲突会在第一秒报错，socket 设置了 `SO_REUSEADDR`，也支持 `--uds` 走 Unix socket。多个 API worker 共享同一个监听 socket 时，`NoSignalServer` 会把待处理的连接交给负载最低的 worker。
 
-## 3.2 拉起 EngineCore 并等它就绪
+### 3.2 拉起 EngineCore 并等它就绪
 
 `build_async_engine_client`（[entry.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/launchers/api_server/entry.py)）构造 `AsyncLLM`，后者通过 `launch_core_engines`（[utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/utils.py)）拉起 EngineCore 子进程，再在 ZMQ 上等待握手。等待上限是 `VLLM_ENGINE_READY_TIMEOUT_S`，默认 600 秒，超时报错写在 [core_client.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core_client.py) 里，报错原文已经说明最常见的原因是大模型加载权重太慢。第一次拉 70B 级别的模型时，先用 `hf download` 把权重预取到本地，比调大超时可靠得多。
 
-## 3.3 EngineCore.\_\_init\_\_：本章最重要的一个函数
+### 3.3 EngineCore.\_\_init\_\_：本章最重要的一个函数
 
 [core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 的构造函数按顺序做了四件事，第 2 章时间线上从“选 runner”到“捕获 CUDA Graph”的全部内容都在这里。
 
@@ -176,7 +176,7 @@ vllm serve Qwen/Qwen3-8B
 
 四件事做完，EngineCore 才构造 Scheduler，并向 APIServer 回报就绪。读到这里，就能解释为什么 `--enforce-eager` 能让启动快一半：它同时跳过了 torch.compile 和 CUDA Graph 捕获，代价是 decode 阶段每一步都要逐个 launch kernel，小批量时吞吐会明显下降[[18]](https://docs.vllm.ai/en/latest/design/cuda_graphs/)。
 
-## 3.4 回到 API server：路由、鉴权、看门狗
+### 3.4 回到 API server：路由、鉴权、看门狗
 
 引擎就绪后，`build_and_serve` 依次构建 FastAPI app、初始化各个 serving 对象，再调用 `serve_http` 启动 uvicorn，打出 `Available routes are:` 和每一条路由。一条 chat 请求在进程之间怎么流转，见下图，第 04 章会完整展开。
 
@@ -184,9 +184,9 @@ vllm serve Qwen/Qwen3-8B
 
 有三处行为和 SGLang 不同，上线前必须清楚。**健康检查**：vLLM 的 `/health` 只调用 `check_health`，看引擎是否处于 errored 状态，处于 errored 就返回 503，整个过程不做前向；SGLang 的 `/health` 会真实生成一个 token[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py)，更能反映服务是否真的可用，但每次探活都要占一个调度槽。**鉴权**：`--api-key`（优先级高于环境变量 `VLLM_API_KEY`）只保护以 `/v1`、`/v2`、`/inference`、`/cohere` 开头的路径（[authenticate.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/serve/middleware/authenticate.py)），`/health` 和 `/metrics` 不受保护，所以公网部署时要在网关上把 `/metrics` 挡掉。**看门狗**：`watchdog_loop` 每 5 秒检查一次引擎，发现引擎已经死掉就主动结束 server，让 K8s 能够重启 Pod；只有设置 `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH=1` 时才保留进程，留给排查用。
 
-# 第 4 章 动手：起服务、冒烟、对账、二次启动
+## 第 4 章 动手：起服务、冒烟、对账、二次启动
 
-## 4.1 起服务
+### 4.1 起服务
 
 ```bash
 cd zero-to-vllm/01-first-server
@@ -199,7 +199,7 @@ MODEL_PROFILE=dense TP=2 bash serve.sh
 
 serve.sh 从公共配置读取 MODEL 和 REVISION，默认监听 127.0.0.1、使用 8192 上下文，日志按模型和运行批次保存在 logs/。脚本不再默认传入 qwen3 reasoning parser、hermes 工具解析器或 qwen3 服务别名。启用解析器前，应核对当前模型模板、引擎版本和返回格式；额外参数通过脚本位置参数传入。原文使用的资料保留供核查：[reasoning outputs](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)、[tool calling](https://docs.vllm.ai/en/latest/features/tool_calling/)、[历史 parser 注册表](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/tool_parsers/__init__.py)。这些链接仅作资料留存，双模型对解析器的支持仍需实测确认。
 
-## 4.2 冒烟测试：六步，任何一步失败都返回非零退出码
+### 4.2 冒烟测试：六步，任何一步失败都返回非零退出码
 
 ```bash
 python3 smoke_test.py                                  # 默认 http://127.0.0.1:8000
@@ -212,7 +212,7 @@ smoke_test.py 只用标准库，依次检查：`/health` 和 `/version`。`/v1/m
 
 读结果时要知道三件事。第一，流式测试里关掉了 thinking（`chat_template_kwargs: {enable_thinking: false}`），因为推理段走的是 `delta.reasoning`，开着 thinking 测出来的“TTFT”，其实是推理段结束的时间。第二，`cached_tokens` 只有服务端加了 `--enable-prompt-tokens-details` 才会返回，没加就是 None，并不说明前缀缓存没生效。命中是按 16 token 一块对齐的，而且最后一个 token 总会被重算，因为采样需要它的 logits，所以哪怕两次 prompt 一模一样，`cached_tokens` 也小于 prompt_tokens[[23]](https://docs.vllm.ai/en/latest/design/prefix_caching/)。第三，客户端测出的 TTFT 包含了网络和前端开销，要和服务端的 `vllm:time_to_first_token_seconds` 直方图对照，两者的差值就是这部分开销。
 
-## 4.3 把启动日志压成一张对账表
+### 4.3 把启动日志压成一张对账表
 
 ```bash
 # 选择本次运行的单个日志，不要把多个日志通配展开后一起传入
@@ -233,7 +233,7 @@ python3 parse_startup_log.py sample_startup.log --json
 
 账本中的激活峰值和运行时开销含估算，单看误差小无法确认配置正确。对账时逐项核对实际权重、精度、TP、其他进程占用、激活峰值和 Graph 显存；双模型还要检查 GDN 状态副本与混合页面对齐。1% 和 10% 都不作为统一验收阈值。下一篇给出分项计算，未经建模的部分单独记录。
 
-## 4.4 第二次启动：三种跳过办法
+### 4.4 第二次启动：三种跳过办法
 
 | 办法 | 跳过什么 | 日志里的变化 | 失效条件 |
 |-|-|-|-|
@@ -251,35 +251,35 @@ MODEL_PROFILE=dense TP=2 bash serve.sh \
 # startup plan 与混合状态恢复另行验证，本处不默认启用。
 ```
 
-# 第 5 章 调参与误区：默认值的来源与换卡变化
+## 第 5 章 调参与误区：默认值的来源与换卡变化
 
-## 5.1 默认批大小按卡分档
+### 5.1 默认批大小按卡分档
 
 ![同一条 vllm serve，换张卡默认批大小就变了：按显存分三档](assets/01-first-server/fig-08.svg)
 
 同一条 `vllm serve` 命令，在 H100 上 `max_num_batched_tokens` 默认是 8192，换到 A100 上就变成 2048。分档逻辑写在 `EngineArgs.get_batch_defaults` 里，H100 和 A100 都有 80 GB 显存，A100 却被单独降档，依据是 PR #17885 的实测：在 A100 上加大 batched tokens 反而会降低吞吐[[25]](https://github.com/vllm-project/vllm/pull/17885)。所以拿两张卡对比时，日志里 `Chunked prefill is enabled with max_num_batched_tokens=` 那一行必须一起贴出来。SGLang 按显存分六档设置 chunked_prefill_size 和 decode 图的最大批大小[[6]](https://docs.sglang.io/docs/advanced_features/server_arguments)，分得更细，但同样是“换卡就变”。
 
-## 5.2 0.92 和 0.83 不是一回事
+### 5.2 0.92 和 0.83 不是一回事
 
 ![vLLM 的 0.92 圈的是整卡，SGLang 的 mem_fraction_static 只圈权重加 KV](assets/01-first-server/fig-09.svg)
 
 迁移时最常见的事故，是把 SGLang 的 `--mem-fraction-static 0.83` 原样填进 vLLM 的 `--gpu-memory-utilization`。vLLM 的 0.83 圈的是整卡，激活和 CUDA Graph 也要从里面扣，结果 KV 会比 SGLang 少好几 GiB。反过来，从 vLLM 搬到 SGLang 时把 0.92 填过去，SGLang 留给激活的空间就不够了。两边的 KV 容量只能用启动日志里的 token 数对齐：vLLM 看 `GPU KV cache size`，SGLang 看 KV 池的 token 数。
 
-## 5.3 max_model_len 管的是单条请求的上限，不管池子大小
+### 5.3 max_model_len 管的是单条请求的上限，不管池子大小
 
 `--max-model-len` 默认读取模型配置，Qwen3-8B 是 40,960。它支持 k、m、g 后缀，小写 k 是 1000，大写 K 是 1024；设成 -1 或 auto 时，如果最长请求放不下，就自动二分出一个能放下的长度（[model.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/model.py)）。很多人以为调小它就能腾出更多 KV，其实不会。池子大小只由 2.3 节的减法决定，调小 max_model_len 只会让日志里的并发倍数变大，并让超长请求在入口处就被拒绝。让池子变小的只有 util：0.85 时 KV 是 49.29 GiB、358,944 个 token，倍数变成 8.76x。
 
-## 5.4 采样默认值读的是模型仓库的配置
+### 5.4 采样默认值读的是模型仓库的配置
 
 `--generation-config` 的默认值是 `auto`，会读取模型仓库里的 `generation_config.json`。Qwen3-8B 的这个文件把 temperature 设成 0.6，top_p 0.95，top_k 20[[26]](https://huggingface.co/Qwen/Qwen3-8B)，于是启动时会看到一行 `Default vLLM sampling parameters have been overridden by the model's generation_config.json`。想用 vLLM 自己的默认值（temperature 1.0），要显式传 `--generation-config vllm`。SGLang 默认同样采用模型的采样配置。做两边的精度或长度对比时，请求里要把 temperature、top_p、top_k 写死，不能依赖任何一边的默认值。
 
-## 5.5 推理段与工具调用的字段名
+### 5.5 推理段与工具调用的字段名
 
 vLLM 把推理段放在 `message.reasoning`（流式时是 `delta.reasoning`）。旧字段名 `reasoning_content` 已经弃用，多轮对话中客户端把它作为输入传回来时，会被自动改名为 `reasoning`（[protocol.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/openai/chat_completion/protocol.py)）。SGLang 输出的字段仍然叫 `reasoning_content`。客户端要同时对接两边，取值时两个字段都读，smoke_test.py 就是这样做的。
 
 > 💡 **常见误区**：拿 SGLang 的默认端口 30000 写探活和网关配置，切到 vLLM 之后全部探活失败。vLLM 默认端口是 8000。另一个高频问题是没开 `--enable-auto-tool-choice` 就发 `tool_choice: auto` 的请求，这时返回 400，报错原文是 `"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set`，跟模型会不会调工具没有关系。
 
-# 第 6 章：启动失败与上线前核对
+## 第 6 章：启动失败与上线前核对
 
 ![启动失败先找最后一条 ERROR：四类报错各对应一个不同的旋钮](assets/01-first-server/fig-10.svg)
 
@@ -306,7 +306,7 @@ vLLM 把推理段放在 `message.reasoning`（流式时是 `delta.reasoning`）�
 
 下一篇 VLLM-02 不碰 GPU，只用纸笔和一个 Python 脚本，把本章里出现的每一个数字都从模型结构和硬件参数推出来，包括 144 KiB/token、399,312 token，以及这张卡上 decode 的理论上限。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准。
 

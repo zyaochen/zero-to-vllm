@@ -6,9 +6,9 @@
 >
 > **代码**：[11-parallelism](../11-parallelism)。sim_parallel.py 只依赖标准库，按源码复刻了 `initialize_model_parallel` 的分组、`get_pp_indices` 的切层、每卡权重和 KV 的账（GQA 复制 KV 头、MLA 每卡存完整 latent、DCP 按 token 切）、TP all-reduce / EP a2a / PP send 的字节数、DCP 合法性校验、EPLB default policy、DP wave 和 CUDA Graph 补齐，以及 SGLang 的参数换算。test_sim_parallel.py 有 19 个单测。parallel_matrix.md 是源码行号和参数对照表。serve_dp_ep.sh 在一台 8 卡机器上切换并行方式、抓日志并压测。文中的分组、显存、字节、balancedness 和 wave 步数都来自这个脚本。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## 稠密 TP 与 MoE EP 分开比较
+### 稠密 TP 与 MoE EP 分开比较
 
 dense 用 TP 基线；moe 另测 TP 与 DP/EP 组合。专家并行分支要求 MODEL_PROFILE=moe，不能把稠密模型送进 EP。MoE 的 35B 总权重仍须驻留，各 rank 权重分配还受共享专家、复制层及并行方式影响。
 
@@ -32,9 +32,9 @@ MODEL_PROFILE=moe bash serve_dp_ep.sh dpep
 8. **DCP 把“复制的 KV”改成“按 token 切的 KV”**。GQA 只有在 tp 大于 KV 头数时才能开，最大 dcp = tp // kv_heads；MLA 最大到 tp。DeepSeek-V3 TP8+DCP8 每卡每 token 8,784 B，一个引擎能放 4.93M token。代价是每层 decode 注意力多一次带 LSE 的合并通信。
 9. **SGLang 把注意力 DP 当作 TP 组里的一种切法，vLLM 把 DP 当作独立的引擎副本**。这导致两边的默认值不同：SGLang 开 attn DP 后 chunked_prefill_size 按 attn_dp_size 除、schedule_conservativeness 乘 0.3；vLLM 每个 DP rank 各有一份完整的调度预算。
 
-# 第 1 章：一张卡不够时，先问不够的是什么
+## 第 1 章：一张卡不够时，先问不够的是什么
 
-## 1.1 四种“不够”
+### 1.1 四种“不够”
 
 Llama-3.1-70B 的 BF16 权重 131 GiB，一张 H100 80 GB 放不下，这是权重不够。Qwen3-8B 一张卡放得下，但 32k 上下文、200 并发时 KV 需要 900 GiB 以上，这是 KV 不够。DeepSeek-V3 FP8 权重 640 GiB，8 张 H200 刚好放下，放下以后每卡剩的 KV 只够几十万 token，这是放下以后 KV 不够。还有一种不是容量问题：模型放得下，KV 也够，但 TPOT 要压到 20 ms 以下，单卡的显存带宽读不完一层权重，这是带宽不够。
 
@@ -48,23 +48,23 @@ Llama-3.1-70B 的 BF16 权重 131 GiB，一张 H100 80 GB 放不下，这是权�
 | EP（专家并行） | MoE 的专家分到不同卡，每卡存整只专家 | 每个 MoE 层 dispatch + combine 两次 all-to-all | 大 MoE 的专家层，配合注意力 DP |
 | DCP（decode 上下文并行） | KV 按 token 交错切到多张卡 | 每层 decode 注意力一次带 LSE 的合并 | 长上下文、MLA、TP 已经大于 KV 头数 |
 
-## 1.2 vLLM 文档给的选法
+### 1.2 vLLM 文档给的选法
 
 vLLM 的并行文档给的经验规则很直接：单机放得下就不并行。单机放不下、多卡能放下就用 TP，TP 取单机卡数。多机时 TP 取每机卡数、PP 取机器数[[2]](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)[[3]](https://vllm.ai/blog/2025-02-17-distributed-inference)。理由是 TP 每层都要 all-reduce，只有在 NVLink 这种几百 GB/s 的互联上才划算；PP 只在段边界发一次激活，跨机的 InfiniBand 也撑得住。文档还点了两种该用 PP 的情况：没有 NVLink 的卡（比如 L40S），以及卡数不能整除模型的头数或层数时。
 
 MoE 模型的选法在 2025 年以后变了。DeepSeek-V3 的技术报告里，推理部署的 decode 阶段用的是注意力 DP、专家 EP（EP320，每卡一个专家）[[4]](https://arxiv.org/abs/2412.19437)；vLLM 的 Wide-EP 博客和 LMSYS 的大规模 EP 博客都走了同一条路：注意力用 DP，专家用 EP，再用 EPLB 平衡负载[[5]](https://vllm.ai/blog/2025-12-17-large-scale-serving)[[6]](https://lmsys.org/blog/2025-05-05-large-scale-ep/)。原因第 3、7 章会算：MLA 在 TP 下每卡存同一份 latent，TP 越大浪费越多；专家层的 GEMM 在 TP 下被切得太窄，EP 下每卡算整只专家，形状更好。
 
-## 1.3 三个模型和两种卡
+### 1.3 三个模型和两种卡
 
 为了让数字可以互相比较，我们固定用三个模型：Llama-3.1-70B（稠密，80 层，8 个 KV 头，BF16）、Qwen3-235B-A22B（MoE，94 层，4 个 KV 头，128 专家 top-8，BF16）、DeepSeek-V3（MoE，61 层，前 3 层稠密，MLA，256 专家 top-8，线性层 FP8）[[4]](https://arxiv.org/abs/2412.19437)[[7]](https://arxiv.org/abs/2505.09388)。卡用 H100 SXM 80 GB 和 H200 141 GB，`--gpu-memory-utilization 0.9`，每卡激活、非 torch 显存和 CUDA Graph 合计按 6 GiB 估算。这个量级取自第 2 篇显存账那套示意口径，不是这三个模型在 H100 / H200 上的实测预留值；换模型规模、TP 度或捕获尺寸后要重新量，再替换这个常数。
 
 模拟器只算字节，不算时间里的启动延迟、内核效率和 RDMA 细节。通信的带宽下限按 NVLink 单向 450 GB/s 算，真机会比下限慢，但不同方案之间的比例关系是可靠的。真机日志和模拟器不一致时，以真机为准。
 
-# 第 2 章 rank 排布：一张卡同时属于几个组
+## 第 2 章 rank 排布：一张卡同时属于几个组
 
 ![rank 的编号决定谁跟谁通信：TP 在最内层，一个 TP 组永远是相邻的几张卡](assets/11-parallelism/fig-01.svg)
 
-## 2.1 一个五维数组
+### 2.1 一个五维数组
 
 vLLM 启动时每个 worker 都会调用 `initialize_model_parallel`（[parallel_state.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/parallel_state.py) 2150–2370 行）。函数开头的注释写明了排布顺序：`ExternalDP x DP x PP x PCP x TP`，并且强调同一个 DP 组里的 rank 必须一起生成，否则会死锁。实现只有几行：把 `arange(world)` reshape 成 `(-1, DP, PP, PCP, TP)` 的五维数组，要 TP 组就直接 `view(-1, tp)`；要别的组，就把对应维度 transpose 到最后，再 `reshape(-1, size)`。
 
@@ -79,7 +79,7 @@ vLLM 启动时每个 worker 都会调用 `initialize_model_parallel`（[parallel
 
 换句话说，rank 号 = ((dp×PP + pp)×PCP + pcp)×TP + tp。TP 是最内层的维度，所以一个 TP 组总是相邻的若干张卡，在 8 卡机器上就是同一台机器的 NVLink 域。PP 和 DP 在外层，跨机时先跨的是它们。这也是“TP 取每机卡数、PP 取机器数”这条经验在代码层面的落点。
 
-## 2.2 四个例子
+### 2.2 四个例子
 
 模拟器的 `layout` 场景按同样的 reshape / transpose 生成分组，第一个例子就是 parallel_state.py 注释里的 TP2×PP4，单测会核对分组和注释里写的一致：
 
@@ -113,23 +113,23 @@ vLLM 启动时每个 worker 都会调用 `initialize_model_parallel`（[parallel
 
 第四个例子是稠密模型的 TP8×DP2，两台机器。没有 EP 组，DP 组是 `[0, 8]`、`[1, 9]`……，跨机。稠密模型开 DP 时，两台机器之间不做任何集合通信，DP 组只在启动阶段用到，第 6 章会讲。
 
-## 2.3 world_size 不含 DP
+### 2.3 world_size 不含 DP
 
 `ParallelConfig.__post_init__`（[parallel.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/parallel.py) 983 行起）里，`world_size = pipeline_parallel_size * tensor_parallel_size * prefill_context_parallel_size`。DP 不在里面，DP 的每个 rank 是一个独立的引擎进程组，各自有 world_size 张卡。所以 `vllm serve -tp 8 -dp 8` 要 64 张卡，`-tp 1 -dp 8` 要 8 张卡。启动日志里每个 DP rank 都会打一遍自己的 world_size。
 
 开 `-ep` 时，MoE 层的并行方式由 `FusedMoEParallelConfig.make`（[config.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/fused_moe/config.py) 1120 行）决定：`ep_size = tp × dp × pcp`，MoE 层内部 tp_size 置为 1。不开 `-ep` 时，MoE 层按 tp × dp 做张量并行，也就是每只专家切成 tp×dp 份。注意，不开 EP 时 DP 也会被并进 MoE 的 TP 组，这一点经常被忽略：`-tp 1 -dp 8` 的 MoE 模型不开 EP，专家层仍然是 TP8。
 
-# 第 3 章 显存账：权重切多少、KV 剩多少
+## 第 3 章 显存账：权重切多少、KV 剩多少
 
 ![DeepSeek-V3 换成 DP8+EP8：每卡权重多 14.6 GiB，整机多放 5.1 倍 token](assets/11-parallelism/fig-02.svg)
 
-## 3.1 TP 切权重的方式
+### 3.1 TP 切权重的方式
 
 Megatron-LM 给出的 Transformer 层切法沿用到现在：QKV 和 MLP 的上投影按列切（`ColumnParallelLinear`、`QKVParallelLinear`、`MergedColumnParallelLinear`），输出投影和 MLP 的下投影按行切（`RowParallelLinear`），两者之间不需要通信，行切的输出做一次 all-reduce[[1]](https://arxiv.org/abs/1909.08053)。vLLM 的实现在 [linear.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/linear.py)，`RowParallelLinear.forward` 里 `reduce_results and tp_size > 1` 时调 `tensor_model_parallel_all_reduce`（1817 行）。embedding 用 `VocabParallelEmbedding` 按词表切，每卡查自己那段，查不到的位置填 0，最后再 all-reduce 一次（[vocab_parallel_embedding.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/vocab_parallel_embedding.py) 562 行）。
 
 KV 头不能切成半个。TP 大于 KV 头数时，`QKVParallelLinear` 让多张卡各存一份相同的 KV 头，每卡 KV 头数是 `max(1, kv_heads // tp)`（[model.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/model.py) 1690 行）[[8]](https://arxiv.org/abs/2305.13245)。Qwen3-235B 只有 4 个 KV 头，TP8 时每两张卡存同一个头，KV 复制 2 倍。MLA 是极端情况：latent 不分头，等价于 1 个 KV 头，TP 多大都是每卡一份完整的 latent[[9]](https://arxiv.org/abs/2405.04434)。
 
-## 3.2 三个模型的账
+### 3.2 三个模型的账
 
 模拟器的 `memory` 场景按这些规则算每卡权重，用 util 0.9 减去权重和 6 GiB 杂项得到 KV 余量，再除以每卡每 token 的 KV 字节，得到一个引擎能放多少 token：
 
@@ -165,7 +165,7 @@ Llama-3.1-70B 这块，TP2×DP4 每卡权重 65.7 GiB，加上 6 GiB 杂项已�
 
 PP2×TP4 和 TP8 的数字完全相同，原因很简单：PP 切层、TP 切每层，每卡分到的权重和 KV 都是 1/8。两者的差别出在通信和流水线空泡上，第 4、5 章再算。PP8 每卡权重多了 1.5 GiB，因为首段和末段各自要放整份 embedding 或 lm_head，第 5 章有每段的账。
 
-## 3.3 DeepSeek-V3：TP8 的 KV 是同一份的 8 个副本
+### 3.3 DeepSeek-V3：TP8 的 KV 是同一份的 8 个副本
 
 DeepSeek-V3 的 TP8 每卡每 token 70,272 B，就是 61 层 × 1,152 B，和单卡一样。8 张卡存的是同一批 token，整机 617k token。DP8+EP8 时注意力不切，每卡要放完整的注意力权重、前 3 层稠密 MLP、embedding 和 lm_head，每卡权重从 79.3 GiB 涨到 93.9 GiB，KV 余量从 40.4 GiB 降到 25.7 GiB，一个 DP rank 只能放 393k token；但 8 个 rank 各存各的请求，加起来 314.6 万，是 TP8 的 5.1 倍。
 
@@ -175,15 +175,15 @@ TP8+EP 和 TP8 每卡权重相同，这一点容易误解。不开 EP 时 MoE �
 
 DP16+EP16 两机时每卡只放 16 只专家，权重降到 55.8 GiB，每个 DP rank 的 KV 涨到 975k token，16 个 rank 合计 1560 万。这就是大规模 EP 的显存逻辑：卡越多，每卡的专家越少，留给 KV 的空间越大，整个集群能并发的请求数超线性增长。DeepSeek 在 decode 上用 EP320，每卡只放一只专家，走的是这条路的终点[[4]](https://arxiv.org/abs/2412.19437)。
 
-## 3.4 Qwen3-235B：GQA 的复制
+### 3.4 Qwen3-235B：GQA 的复制
 
 Qwen3-235B 有 4 个 KV 头，TP8 时 KV 复制 2 倍，每卡每 token 48,128 B。DP8+EP8 时每卡存全部 4 个头，每 token 192,512 B，是 TP8 的 4 倍。一个 DP rank 只有 289k token，8 个加起来 231 万，还比 TP4×DP2+EP 的 281 万少。GQA 模型的 KV 本来就小，DP 去掉的重复只有 2 倍，换来的是每卡多存一份完整注意力权重，未必划算。TP8+DCP2 把那 2 倍复制改成按 token 切，一个引擎直接到 289 万，第 9 章细讲。
 
-# 第 4 章 TP 的通信：每层两次 all-reduce
+## 第 4 章 TP 的通信：每层两次 all-reduce
 
 ![EP 只把 token 送给命中的专家：每 token 的通信量是 TP 的四分之一](assets/11-parallelism/fig-03.svg)
 
-## 4.1 次数和字节
+### 4.1 次数和字节
 
 TP 每层有两次 all-reduce：注意力的输出投影之后一次，MLP 的下投影之后一次；embedding 查表之后再加一次。Llama-70B 80 层，一个 decode step 是 80×2+1 = 161 次。每次的消息是 batch × hidden × 2 字节，B=64 时 64×8192×2 = 1 MiB。ring all-reduce 每张卡要发送 2(n−1)/n 倍的消息，TP8 时每次 1.75 MiB，161 次就是 281.8 MiB，按 450 GB/s 的单向带宽是 657 µs。模拟器的 `comm` 场景：
 
@@ -216,7 +216,7 @@ TP 的 all-reduce 次数和层数成正比、和 batch 无关；EP 的字节数�
 
 “全组每 token”这一列要注意口径：TP8 的 B 是全组处理的 batch，DP8 的 B 是每个 DP rank 的 batch，全组处理 8B 个 token。按 token 摊下来比较才公平。EP 的字节随 top-k 走：DeepSeek-V3 每个 token 选 8 只专家，EP8 时平均命中 5.29 个 rank、其中远端 4.63 个。按 rank 去重发送（DeepEP 的做法）比按专家逐份发送少三分之一的字节[[10]](https://github.com/deepseek-ai/DeepEP)。EP 越大，去重的收益越小，EP64 时 7.68 个 rank 已经接近 8。
 
-## 4.2 vLLM 的 all-reduce 不是一个实现
+### 4.2 vLLM 的 all-reduce 不是一个实现
 
 同样一次 `tensor_model_parallel_all_reduce`，在 vLLM 里会按消息大小和硬件走不同的实现。`CudaCommunicator.all_reduce`（[cuda_communicator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/device_communicators/cuda_communicator.py) \~369–445 行）的判断顺序依次为：FlashInfer all-reduce（默认开，`VLLM_ALLREDUCE_USE_FLASHINFER=1`）、NCCL symmetric memory、quick all-reduce（ROCm）、FlashInfer PCIe IPC、AITER（ROCm）、vLLM 自己的 custom all-reduce、torch symm_mem、PyNccl。前面哪一个说“这个尺寸我能做”，就用哪一个。
 
@@ -224,15 +224,15 @@ custom all-reduce 是 vLLM 早期为小消息写的 one-shot / two-shot 内核�
 
 这解释了一个常见现象：同一个模型，decode batch 从 16 涨到 64，TPOT 上升的幅度不是线性的，中间会有台阶，台阶的位置就是 all-reduce 换实现的边界。用 nsys 看 decode step 时，内核名会告诉你走的是哪一条：`cross_device_reduce_1stage` 是 custom all-reduce，`ncclDevKernel_AllReduce` 是 NCCL。第 18 篇讲 profiling 时会再用到。
 
-## 4.3 SGLang 的 TP 通信
+### 4.3 SGLang 的 TP 通信
 
 SGLang 的 TP 切法同样来自 Megatron，线性层的实现最早就是从 vLLM 移植过去的。差别在 MoE 模型上：SGLang 可以让注意力用 DP、稠密 MLP 和共享专家用另一个 TP 大小（`--moe-dense-tp-size`）[[11]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/parallel.py)。LMSYS 的博客解释了为什么要把它设成 1：DeepSeek-V3 稠密 MLP 的中间维 18432，TP32 时切成 576 宽，凑不成 128 的倍数，GEMM 效率差；改成 DP 后，原来的两次 all-reduce 换成一次 reduce-scatter 加一次 all-gather，通信量减半[[6]](https://lmsys.org/blog/2025-05-05-large-scale-ep/)。vLLM 在 `-dp N -ep` 下注意力和稠密层都是 DP（tp=1），等价于 SGLang 的 `moe_dense_tp_size=1`。
 
-# 第 5 章 PP：切层和流水线空泡
+## 第 5 章 PP：切层和流水线空泡
 
 ![PP 只在段边界送一次 hidden，代价是空泡：在途的 batch 少于 pp 个，卡就在等](assets/11-parallelism/fig-04.svg)
 
-## 5.1 余数层给谁
+### 5.1 余数层给谁
 
 PP 按层切段，每段一组卡。层数不能被 pp 整除时，多出来的层给谁，决定了每段的显存是否均衡。`get_pp_indices`（[utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/utils.py) 198–240 行）的做法是把余数层从倒数第 2 段开始往前分，docstring 写了原因：最后一段有 final norm 和 lm_head，第一段有 embedding，这两段本来就重，余数层避开它们。切分不均时会打一行 INFO：“Hidden layers were unevenly partitioned: [...]”。也可以用 `VLLM_PP_LAYER_PARTITION="15,16,15,15"` 手动指定。模拟器的 `pp` 场景：
 
@@ -256,11 +256,11 @@ batch 不够 pp 个时流水线有空泡：in-flight 1 个 batch 的 PP4，每�
 
 DeepSeek-V3 61 层 PP4 是 [15, 15, 16, 15]，余 1 层给第 3 段。80 层 PP3 是 [27, 27, 26]：余 2 层，从倒数第 2 段往前分，第 2 段和第 1 段各多一层。PP3 时“倒数第 3 段”就是第一段，这是唯一会让首段变重的情况。Llama-70B PP4 每段 20 层，首末两段各多 1.95 GiB（embedding 和 lm_head 各 128256×8192×2 字节），中间两段一样重。KV 余量由最重的那一段决定。
 
-## 5.2 段之间送什么
+### 5.2 段之间送什么
 
 段边界送的是 `IntermediateTensors`（[sequence.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/sequence.py) 12 行），对 Llama 是 hidden_states 和 residual 两个张量。每步只送一次，B=256 时 8 MiB，跨 InfiniBand 的 400 Gb/s 也只要 0.17 ms。这就是 PP 适合跨机的原因：它的通信和层数无关，只和段数有关。GPipe 最早把这种切法用在训练上，靠 micro-batch 把流水线填满[[12]](https://arxiv.org/abs/1811.06965)；推理没有反向，填满流水线靠的是同时在飞的多个 batch。
 
-## 5.3 同时在飞几个 batch
+### 5.3 同时在飞几个 batch
 
 PP4 时，如果引擎一次只有一个 batch 在跑，第 1 段算完交给第 2 段以后就闲着，等这个 batch 跑完四段、采样完、调度出下一个 batch 才能接着算，每张卡 3/4 的时间在等。vLLM 用 batch queue 解决：`EngineCore` 里 `batch_queue_size = max_concurrent_batches`，大于 1 时走 `step_with_batch_queue`（[core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 215、715 行），调度器不等上一个 batch 的结果就调度下一个。
 
@@ -268,17 +268,17 @@ PP4 时，如果引擎一次只有一个 batch 在跑，第 1 段算完交给第
 
 SGLang 的 PP 用 `--pp-size`，实现上同样是多个 micro-batch 在段间流动，参数说明里把它定位为跨机部署和长上下文 prefill 的手段[[11]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/parallel.py)[[13]](https://docs.sglang.io/docs/advanced_features/server_arguments)。两边在推理 PP 上的思路没有本质差别，差别更多在调度：vLLM 的 batch queue 由引擎核心统一管理，SGLang 的 PP 调度器给每个 micro-batch 单独维护状态。
 
-# 第 6 章 DP：独立引擎、wave 和 dummy batch
+## 第 6 章 DP：独立引擎、wave 和 dummy batch
 
 ![MoE 的 DP rank 没活也要陪跑：dummy batch、16 步一同步、按最忙的补齐](assets/11-parallelism/fig-05.svg)
 
-## 6.1 稠密模型和 MoE 模型走两条路
+### 6.1 稠密模型和 MoE 模型走两条路
 
 DP 在 vLLM 里有两种完全不同的含义。引擎类在 [core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 1594–1603 行选择：只有 MoE 模型且 dp > 1 时用 `DPEngineCoreProc`；稠密模型的每个 DP rank 调 `reconfigure_for_independent_dp_rank()`，当成独立的 `EngineCoreProc` 跑。稠密模型的 DP 和起 N 个 `vllm serve` 前面挂一个负载均衡器没有区别，各 rank 之间不做任何集合通信。离线模式（`LLM` 类）下对稠密模型开 DP 会直接报错：“Offline data parallel mode is not supported/useful for dense models.”（[parallel.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/parallel.py) 1050 行）。
 
 MoE 模型就不行了。每个 MoE 层的 dispatch 和 combine 是 EP 组上的集合通信，组里每个 rank 都必须到场，哪怕它这一步没有请求。vLLM 的 DP 文档原话是：MoE 模型的 DP rank 之间“需要同步”，空闲的 rank 要执行 dummy forward pass[[14]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)。Wide-EP 博客也提到，一个计算密集的 prefill 会拖慢整个 EP 组[[5]](https://vllm.ai/blog/2025-12-17-large-scale-serving)。
 
-## 6.2 wave：全局有活就一起走
+### 6.2 wave：全局有活就一起走
 
 `DPEngineCoreProc.run_busy_loop`（core.py 2567 行起）每一步做三件事：本地有活就正常执行。本地没活、但全局还有活，就调 `execute_dummy_batch`（[gpu_worker.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py) 1469 行，内部是 `_dummy_run(1, uniform_decode=True)`）。全局都没活了，就结束这个 wave，`current_wave += 1`，通知 coordinator。新请求到来时，coordinator 给所有 rank 广播 START_DP_WAVE，大家一起进入下一个 wave。
 
@@ -306,29 +306,29 @@ MoE 模型就不行了。每个 MoE 层的 dispatch 和 combine 是 EP 组上的
 
 四个 rank 都在第 40 步干完时，wave 要等到第 48 步的同步才能发现，每个 rank 多跑 8 步 dummy。(97, 5, 5, 5) 是最差的情况：一个 rank 有一条长请求，另外三个 rank 早早干完，却要陪跑 107 步 dummy。dummy batch 是 1 token 的 uniform decode，代价很小，但 MoE 层的 a2a 一次不少，整个 EP 组的步长由最慢的那个 rank 决定。这就是 DP 负载均衡重要的原因。
 
-## 6.3 每步 token 数要补齐
+### 6.3 每步 token 数要补齐
 
 dummy batch 解决的是“到场”，补齐解决的是“形状”。每一步开始前，`_synchronize_dp_ranks`（[dp_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/dp_utils.py) 122–187 行）做一次 all-reduce，拿到各 rank 的 token 数、是否切 microbatch、CUDA Graph 模式。CUDA Graph 模式取全组最小值；只要不是 NONE，所有 rank 都把 token 数补到全组最大值对应的 CUDA Graph 尺寸。原因是 a2a 内核（尤其 DeepEP 的 low latency 模式）在 CUDA Graph 里录的是固定的缓冲区大小，各 rank 必须一致。
 
 表里第一行 (37, 5, 0, 64)，补齐后每个 rank 都跑 64 个 token，浪费 59%。(300, 12, 12, 12) 浪费 72%。(2048, 16, 16, 16) 里有一个 rank 在做 2048 token 的 prefill，超过最大 capture 尺寸，它只能走 eager，于是全组的 CG 模式退化为 NONE，不再补齐，但其他三个 rank 这一步也失去了 CUDA Graph。混合负载下，prefill 会让整个 EP 组的 decode 变慢，这是第 15 篇要讲 PD 分离的一个直接原因。
 
-## 6.4 请求分到哪个 rank
+### 6.4 请求分到哪个 rank
 
 前端把请求分给 DP rank 的逻辑在 [core_client.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core_client.py) \~1790–1825 行。每个 rank 的分数是 `max(client_count × inflight, waiting + running)`，有排队时再加 `waiting × 6.0 × max(0, kv_usage − 0.5)`：KV 用量低于 50% 时排队不罚分，高于 50% 后线性加罚，到 100% 时罚 3 倍。分数最低的 rank 得到请求，扫描起点每次轮转，避免平局总选同一个。coordinator 每 100 ms 推送一次各 rank 的 waiting / running；两次推送之间，前端自己累加刚分出去的请求数。源码里留了一个 TODO：DP 很大时改用 power-of-two-choices。
 
 这套均衡只看请求数和 KV 压力，不看前缀缓存命中。多轮对话的请求被分到不同 rank，前缀缓存就失效了。需要缓存感知路由时，vLLM 提供 `--data-parallel-external-lb` / `--data-parallel-hybrid-lb`，每个 DP rank 暴露自己的端口，交给外部路由器（vLLM Router、llm-d）做 KV 感知调度[[14]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)[[15]](https://vllm.ai/blog/2025-12-13-vllm-router-release)，第 19 篇再展开。`--max-num-seqs` 和 `--max-num-batched-tokens` 都按每个 DP rank 各算一份，全局总量要乘以 DP 数。
 
-# 第 7 章 EP：dispatch、combine 和 all2all 后端
+## 第 7 章 EP：dispatch、combine 和 all2all 后端
 
 ![注意力按请求切，专家按编号切：MoE 的每一层，token 都要出门两次再回来](assets/11-parallelism/fig-06.svg)
 
-## 7.1 一个 MoE 层里发生了什么
+### 7.1 一个 MoE 层里发生了什么
 
 GShard 把 MoE 的专家分到不同设备上，token 经过路由后用 all-to-all 发到专家所在的设备，算完再 all-to-all 发回来[[16]](https://arxiv.org/abs/2006.16668)。推理沿用这套结构：先由 router 给每个 token 选出 top-k 只专家，再由 dispatch 把 token 发到专家所在的 rank，各 rank 对收到的 token 执行本地专家的 grouped GEMM，最后通过 combine 把结果发回原 rank 并按路由权重加权求和。DeepSeek-V3 有 58 个 MoE 层，每层 dispatch 和 combine 各一次，所以表里是 116 次 a2a。
 
 dispatch 发的是 FP8 激活加每 128 维一个 fp32 scale，每 token 7,392 B；combine 发回 BF16，每 token 14,336 B。combine 比 dispatch 重一倍，这也是 DeepEP 区分两个方向分别优化的原因[[10]](https://github.com/deepseek-ai/DeepEP)。
 
-## 7.2 vLLM 的 all2all 后端
+### 7.2 vLLM 的 all2all 后端
 
 `--all2all-backend` 的候选在 [parallel.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/parallel.py) 45–60 行，默认 `allgather_reducescatter`（220 行）。vLLM 的 EP 部署文档给的选法[[17]](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment/)：
 
@@ -343,7 +343,7 @@ dispatch 发的是 FP8 激活加每 128 维一个 fp32 scale，每 token 7,392 B
 
 allgather_reducescatter 在单机 8 卡上够用：NVLink 带宽高，all-gather 发全部 token 虽然比 a2a 多发，但实现简单、对 batch 形状不挑。跨机时它的字节随 EP 线性增长，必须换 DeepEP。DeepEP 的 low-latency 模式把 dispatch 做成 masked 布局：每个本地专家预留固定大小的接收缓冲区，用掩码标出有效 token，形状固定所以能录进 CUDA Graph，代价是缓冲区按最大 batch 预留[[10]](https://github.com/deepseek-ai/DeepEP)。这正是第 6 章里“所有 rank 补齐到同一个 CG 尺寸”的来源。
 
-## 7.3 单机和两机的命令
+### 7.3 单机和两机的命令
 
 vLLM 文档给的单机命令（H200 或 H20）[[17]](https://docs.vllm.ai/en/latest/serving/expert_parallel_deployment/)：
 
@@ -372,21 +372,21 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 --all2all-backend deepep_low_latency \
 
 `--api-server-count=8` 起 8 个 API server 进程，分摊 tokenize 和 HTTP 处理。DP16 时单个前端进程会先成为瓶颈，这在第 3 篇讲进程模型时提过。TP=1 时注意力在每个 DP rank 上完整复制；TP>1 时注意力在每个 DP 组内按 TP 切，EP 大小始终是 TP×DP。
 
-## 7.4 DBO：两个 microbatch 交错
+### 7.4 DBO：两个 microbatch 交错
 
 a2a 期间 GPU 的计算单元闲着。`--enable-dbo`（dual batch overlap）把一个 batch 切成两个 microbatch，一个在算注意力和专家 GEMM 时，另一个在做 dispatch / combine。触发门槛在 `check_ubatch_thresholds`（[ubatch_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/ubatch_utils.py) 140 行起）：decode ≥ 32 token（`--dbo-decode-token-threshold`）、prefill ≥ 512 token 才切；如果补齐后第二个 microbatch 是空的，就放弃切分。是否切分也要全组一致，是第 6 章那次 all-reduce 交换的字段之一。Wide-EP 博客描述了实现：每个 microbatch 一个 worker 线程，用 CUDA event 在两个线程之间交接 GPU[[5]](https://vllm.ai/blog/2025-12-17-large-scale-serving)。
 
 Wide-EP 博客报告，在 CoreWeave 的 H200 + InfiniBand CX-7 集群上，DeepSeek 的 decode 吞吐从约 1.5k 提升到 2.2k tok/s/H200，来源是 silu-mul-quant 融合、Cutlass QKV 内核、TP 注意力的修复和 DBO 几项合起来[[5]](https://vllm.ai/blog/2025-12-17-large-scale-serving)。DBO 的收益依赖 batch 足够大，小 batch 时切成两半反而让每个 GEMM 更小；32 token 的门槛就是为此设的。SGLang 的对应功能是 `--enable-two-batch-overlap`，切分时用 `tbo_token_distribution_threshold=0.48` 控制两半的 token 比例[[18]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py)。
 
-# 第 8 章 EPLB：专家的负载均衡
+## 第 8 章 EPLB：专家的负载均衡
 
 ![EPLB 的主力是冗余专家：16 卡从 0.552 到 0.805，加副本才到 0.984](assets/11-parallelism/fig-07.svg)
 
-## 8.1 专家负载不均衡的成因
+### 8.1 专家负载不均衡的成因
 
 router 选专家看的是 token 内容，不看专家在哪张卡上。真实流量下，少数专家被调用的次数是平均值的好几倍，而 EP 下一个 MoE 层的耗时由最忙的那张卡决定。DeepSeek-V3 的技术报告专门讲了推理侧的冗余专家：根据线上统计找出高负载专家，复制到别的卡上，并定期调整[[4]](https://arxiv.org/abs/2412.19437)。对应的算法开源成了 EPLB[[19]](https://github.com/deepseek-ai/EPLB)，vLLM 的 default policy 就是它的移植（[default.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/eplb/policy/default.py)）。
 
-## 8.2 四步算法
+### 8.2 四步算法
 
 | 步骤 | 函数（default.py 行号） | 做什么 |
 |-|-|-|
@@ -397,7 +397,7 @@ router 选专家看的是 token 内容，不看专家在哪张卡上。真实流
 
 第 1 步的分层（`rebalance_experts_hierarchical`，103 行）要求 GPU 数能被节点数整除；不能整除时告警“num_gpus % num_nodes != 0, not using hierarchical rearrangement algorithm.”（[eplb_state.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/eplb/eplb_state.py) 850 行），退回全局策略。路由时一个 token 选到有多个副本的专家，用 Knuth 乘法哈希 (token_idx × 2654435769) & 0xFFFFFFFF % 副本数 选副本（[base_router.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/fused_moe/router/base_router.py) 54 行），不看各副本的实时负载。
 
-## 8.3 合成负载下的效果
+### 8.3 合成负载下的效果
 
 模拟器的 `eplb` 场景用对数正态分布合成每层 256 只专家的负载（最热专家是平均值的 7.9 倍），比较默认的 linear 放置、round_robin、EPLB 不加冗余和加冗余几种情况。balancedness 的定义和 vLLM 日志一致，即各层平均卡负载之和除以各层最忙卡负载之和（eplb_state.py 631 行）。
 
@@ -431,7 +431,7 @@ vLLM 默认 window_size=1000、step_interval=3000，计数器从 3000 - 3000//4 
 
 合成负载只能说明趋势。真实流量的倾斜程度和变化速度因业务而异，以 `log_balancedness` 的日志为准。round_robin 放置在这组数据上比 linear 还差，这只是这组数据的结果，它的作用是在相邻专家负载相关时打散热点；`--expert-placement-strategy round_robin` 只在没有冗余专家时有意义。
 
-## 8.4 什么时候重排
+### 8.4 什么时候重排
 
 默认配置：`window_size=1000`、`step_interval=3000`、`num_redundant_experts=0`、`use_async=True`。计数器初值是 `step_interval − step_interval // 4` = 2250（eplb_state.py 466–471 行），每步加 1（dummy 步也算），到 3000 触发重排并清零（682–693 行）。所以首次重排在启动后第 750 步，之后每 3000 步一次。负载只在重排前的最后 1000 步记录（`_should_record_current_step`，697 行起），开 `log_balancedness` 时还会在日志步记录。
 
@@ -444,21 +444,21 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 -dp 8 -ep --enable-eplb \
 
 校验在 parallel.py 542–630 行：开 EPLB 必须开 EP；`num_redundant_experts > 0` 必须开 EPLB。SGLang 的对应参数是 `--enable-eplb --ep-num-redundant-experts 32`，默认每 `eplb_rebalance_num_iterations=1000` 步重排一次，比 vLLM 更频繁，另有 `eplb_rebalance_layers_per_chunk` 控制每次搬几层[[18]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py)。vLLM 的 Elastic EP 还支持在运行中增减 EP rank，重排逻辑复用同一套 policy[[20]](https://vllm.ai/blog/2026-05-14-elastic-expert-parallelism)。
 
-# 第 9 章 DCP：把复制的 KV 改成按 token 切
+## 第 9 章 DCP：把复制的 KV 改成按 token 切
 
 ![DCP 把“复制的 KV”改成“按 token 切的 KV”：同样的卡，能放下 dcp 倍的上下文](assets/11-parallelism/fig-08.svg)
 
-## 9.1 从哪里来
+### 9.1 从哪里来
 
 第 3 章算过，TP 大于 KV 头数以后，多出来的卡只能复制 KV；MLA 更是每张 TP 卡一份完整的 latent。decode context parallel（DCP）的想法是：既然这些卡存的是同样的头，不如让它们存不同的 token。初版由 Moonshot AI 贡献（PR #23734），NVIDIA 的 Helix 是同一类思路[[21]](https://github.com/vllm-project/vllm/pull/23734)[[22]](https://vllm.ai/blog/2026-08-07-decode-context-parallelism)。开法是 `-dcp N`，DCP 组是 TP 组里相邻的 N 张卡（第 2 章），不增加卡数。
 
-## 9.2 单步 decode 的计算流程
+### 9.2 单步 decode 的计算流程
 
 KV 按 token 交错切：`cp_kv_cache_interleave_size=1` 时，第 i 个 token 的 KV 写到 DCP 组里第 i % dcp 张卡。decode 时每张卡只有 1/dcp 的 KV，算出的是局部注意力。vLLM 的 DCP 博客描述了完整流程[[22]](https://vllm.ai/blog/2026-08-07-decode-context-parallelism)：DCP 组内先 all-gather query（每张卡原本只有自己那份头的 query），每张卡用全部 query 对本地 KV 算注意力，同时返回 log-sum-exp（LSE）；再用 LSE 做数值稳定的合并，把局部输出合成完整输出，最后按头 reduce-scatter 回各卡。
 
 合并内核有两种实现，由 `--dcp-comm-backend` 选择（`DCPCommBackend = ["ag_rs", "a2a"]`，默认 ag_rs，parallel.py 631 行 `set_dcp_defaults`）：`cp_lse_ag_out_rs` 是 all-gather LSE、reduce-scatter 输出；`dcp_a2a_lse_reduce` 用一次 all-to-all（[dcp.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/ops/dcp.py) 471、939 行）。FlashAttention 后端在构造时根据这个配置选合并函数（[flash_attn.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backends/flash_attn.py) 1167–1172 行）。后端必须声明 `supports_dcp`，并能在 decode 时返回 LSE（`can_return_lse_for_decode`），否则选择器把它列为不合法，原因写“DCP not supported”（[backend.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backend.py) 351 行）。目前声明支持的有 FLASH_ATTN、FLASHINFER，以及 FLASHMLA、FLASH_ATTN_MLA、FLASHINFER_MLA、CUTLASS_MLA、TRITON_MLA 等 MLA 后端。这是上一篇说的“并行方式和注意力后端之间的约束”最直接的一例。另一个约束是不支持变长 decode 的后端开 DCP 时 `reorder_batch_threshold` 被强制设为 1（backend.py 692–695 行），投机解码的多 token 验证会被当成 prefill 处理。
 
-## 9.3 合法性
+### 9.3 合法性
 
 GQA 模型的校验在 [model.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/model.py) 1585–1613 行，三条：tp 必须大于 KV 头数（否则没有复制可以改切），dcp 不能超过 `tp // kv_heads`，每个 KV 头对应的 query 头数必须能被 dcp 整除。MLA 等价于 1 个 KV 头，dcp 最大到 tp。模拟器的 `dcp` 场景：
 
@@ -480,17 +480,17 @@ MLA：每个 TP rank 本来就存完整 latent（等价于 1 个 KV 头），所
 
 Llama-3.1-70B 有 8 个 KV 头，TP8 时每卡正好 1 个头，没有复制，开 DCP2 直接报错；TP16 时才有 2 倍复制可以改切。Qwen3-235B 4 个 KV 头，TP8 最多 DCP2。DeepSeek-V3 TP8 可以开到 DCP8，每卡每 token 从 70,272 B 降到 8,784 B，第 3 章的表里一个引擎从 617k token 变成 493 万。
 
-## 9.4 收益和代价
+### 9.4 收益和代价
 
 vLLM 的 DCP 博客在 8×B200 上跑 Kimi K2.6（NVFP4，MLA），输入中位数约 67k token：TP8 在并发 64 时 KV 已经用满 100%，吞吐约 1,863 tok/s/GPU；TP8+DCP8 能把并发开到 512，KV 用量 82%，吞吐 6,091 tok/s/GPU[[22]](https://vllm.ai/blog/2026-08-07-decode-context-parallelism)。收益来自 batch 能开大，单步反而更慢：DCP 每层 decode 多一次 query all-gather 和一次 LSE 合并，单个请求的 TPOT 会变差。博客也提到了 `VLLM_DCP_Q_REPLICATE=1`，让每卡直接计算全部 query 头、省掉 query 的 all-gather，适合 query 头不多的情况。
 
 所以 DCP 和第 3 章的 DP+EP 是两种去重方式。DP+EP 按请求分，每个 rank 存自己的请求的全部 KV，适合大量中短请求；DCP 按 token 分，每条请求的 KV 散在 dcp 张卡上，适合少量超长请求。两者可以叠加：`-dp 2 -tp 4 -dcp 2` 就是第 2 章的第三个例子。SGLang 的对应参数是 `--dcp-size`，`dcp_comm_backend` 有 ag_rs、a2a、fi_a2a 三种，默认在支持的硬件上用 fi_a2a、否则在 CUDA 上用 a2a，和 vLLM 默认的 ag_rs 不同[[11]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/parallel.py)。
 
-# 第 10 章：对照 SGLang，动手核对
+## 第 10 章：对照 SGLang，动手核对
 
 ![同一台 8 卡机，SGLang 的 --tp 8 就是全部卡；vLLM 的 -tp 8 -dp 8 却是 64 卡](assets/11-parallelism/fig-09.svg)
 
-## 10.1 同一部署在两边引擎的参数写法
+### 10.1 同一部署在两边引擎的参数写法
 
 模拟器的 `sglang` 场景把 8×H200 跑 DeepSeek-V3 的几种部署按两边的参数写出来：
 
@@ -542,11 +542,11 @@ vLLM 的 DCP 博客在 8×B200 上跑 Kimi K2.6（NVFP4，MLA），输入中位�
 | DCP 合并 | 默认 ag_rs | 默认 fi_a2a / a2a |
 | DP 负载均衡 | 内置：请求数 + KV 压力打分；可交给外部路由 | 内置 round-robin / 最短队列，外部用 sgl-router |
 
-## 10.2 选型的顺序
+### 10.2 选型的顺序
 
 把前面九章压成一个决策顺序。第一步看权重：单卡放得下就不切。单机放得下就 TP（稠密）或 DP+EP（MoE）。单机放不下就加机器，稠密模型 TP=每机卡数、PP=机器数，MoE 模型 DP+EP 跨机、换 DeepEP 后端。第二步看 KV：MLA 或 KV 头少的模型，TP 下 KV 是复制的，并发上不去就考虑 DP+EP（请求多）或 DCP（上下文长）。第三步看负载：MoE 开 EPLB 并打开 balancedness 日志，低于 0.8 再加冗余专家，每卡 1 个通常够用。第四步看延迟：DP+EP 和 DCP 都在用单请求的延迟换吞吐，TPOT 有硬要求时 TP 仍然是最稳的选择。
 
-## 10.3 在模拟器上核对
+### 10.3 在模拟器上核对
 
 ```bash
 cd zero-to-vllm/11-parallelism
@@ -563,7 +563,7 @@ python3 -m unittest test_sim_parallel -v
 
 可以试几件事：把你的模型（层数、KV 头、专家数、dtype）加进模拟器的模型表，看 TP8、DP8+EP8、TP8+DCP 三种方案的单引擎和全部 token。把 eplb 场景的 sigma 调到 0.5 或 1.5，看冗余专家的收益怎么变。在 dp 场景里换几组各 rank 的完成步数，看 dummy 步数和 dp_sync_interval 的关系。
 
-## 10.4 在真实服务上核对
+### 10.4 在真实服务上核对
 
 ```bash
 # 每条启动命令独立运行；停止旧服务后再切换配置
@@ -587,7 +587,7 @@ MODEL_PROFILE=dense bash serve_dp_ep.sh bench
 
 读结果时注意三件事。第一，DP 模式下 “GPU KV cache size: N tokens” 每个 DP rank 各打一行（[kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py) 1148 行），要把 N 加起来再和 TP8 比；单条请求能用的上限仍是一个 rank 的 N。第二，EPLB 的 balancedness 日志在启动后约 750 步才反映第一次重排，之前看到的是默认 linear 放置的值，压测要跑够步数。第三，bench 的并发 256 对 DP8 来说每个 rank 只有 32 个请求，正好卡在 DBO 的 decode 门槛上；比较 DBO 开关时要把并发调到 512 以上，否则看不到差别。
 
-## 10.5 读源码的顺序
+### 10.5 读源码的顺序
 
 按顺序依次读 config/parallel.py 45–60、220、542–630、631、889–914、983、1050，distributed/parallel_state.py 2150–2370，model_executor/layers/linear.py 436、1011、1653、1817，vocab_parallel_embedding.py 206、562，config/model.py 1585–1613、1690，distributed/device_communicators/cuda_communicator.py 369–445，all_reduce_utils.py 31、123，distributed/utils.py 198–240，config/vllm.py 603–613，v1/engine/core.py 215、715、1594–1603、2567–2675，v1/engine/core_client.py 1785–1830，v1/worker/dp_utils.py 122–187，ubatch_utils.py 129–148，model_executor/layers/fused_moe/config.py 1120，fused_moe/router/base_router.py 45–60，distributed/eplb/eplb_state.py 466–471、631–642、666–716、850，eplb/policy/default.py 22、75、103、191、273，v1/attention/ops/dcp.py 471、939，以及 v1/attention/backend.py 351、692、822–889。SGLang 读 arg_groups/fields/parallel.py、fields/exec\_.py、overrides.py 1612–1621、parallel_hook.py 318–335。parallel_matrix.md 里有逐行对照。
 
@@ -607,7 +607,7 @@ MODEL_PROFILE=dense bash serve_dp_ep.sh bench
 
 到这里，模型已经能切到多张卡、多台机器上。下一篇 VLLM-12 换一个方向压显存和带宽：FP8、INT4、NVFP4 的权重量化在 vLLM 里怎么接入、哪些内核负责计算、KV cache 量化怎么影响注意力后端的选择，以及量化之后精度怎么验。第 3 章里那些每卡权重的数字，换一种 dtype 会整体改写。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
 

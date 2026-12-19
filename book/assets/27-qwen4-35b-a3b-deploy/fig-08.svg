@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
+<svg font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420">
 <rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
 <text x="40" y="58" font-size="24" fill="#1F2329" font-weight="bold" data-role="title">按 4.5 GB 激活读量估算，DGX Spark 带宽墙仅 61 tok/s，B200 达 1,778 tok/s</text>
 <text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">单流 decode 理论带宽上限（FP8 权重，实际通常受小 GEMM / GDN / UVA 影响落到 30%-65%）</text>
