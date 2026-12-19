@@ -6,7 +6,7 @@
 >
 > **代码**：[23-deepseek-v41-deploy](../23-deepseek-v41-deploy)。deploy_planner.py 有七个场景：ckpt 拆 checkpoint，mem 算每卡显存，kv 算每 token 字节，indexer 算三种版本的预留，host 算 Engram 放主机时的 pinned 内存，decode 做带宽估算并和公开实测对比，rank 把十几种配置排在一起。serve.sh 是十个档位的启动命令，bench.sh 是冒烟、并发扫描和长上下文压测。22 个单测把字节数钉在源码常量上，把校准钉在 H200 recipe 和 4×PRO 6000 实测上。规划器只用 Python 标准库，不需要 GPU。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 部署专项保留原测试对象
 
@@ -16,17 +16,17 @@ DeepSeek-V4.1-Flash 的 checkpoint、硬件选择和日志仍按原模型保存�
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **614 GB 里有 189 GiB 可以不进显存。**checkpoint 475.3 GiB，其中 Engram 表 188.83 GiB 是按 n-gram 哈希查表，可以整张搬到主机内存，GPU 每步只取命中的行。剩下 286.5 GiB 要进显存，TP8 时每卡 35.8 GiB。消费级卡能不能跑，先看这 286.5 GiB 除以卡数放不放得下。
-2. **非 SM100 的卡，KV 容量要按博客数字的一半算。**博客写的 890 B/token 是 SM100 的 nvfp4 格式。H20（SM90）、RTX PRO 6000 和 5090（SM120）、4090（SM89）用的是 fp8_ds_mla，每 token 1790 B。同样的显存，token 数少一半。
-3. **消费级首选 4×RTX PRO 6000 加 384 GB 内存。**主线 vLLM 要配带 flashinfer#4380 的 FlashInfer。估算 KV 8.08M token，1M 上下文并发 7.7。c1 估算 424 tok/s，社区实测 252–492；c16 估算 1421，实测 1150–1669。4090 主线不支持，只能走 SM89 分叉；8×4090 24G 放不下。
-4. **数据中心首选 8×H20-3e 141G，TP8、Engram 留显存。**估算 KV 31.79M token，主机内存 128 GB 就够。H20 算力只有 H100 的零头，但 4.0–4.8 TB/s 的带宽正好对上 decode 的需求。8×H20 96G 直接套 recipe 的 H100 模板，Engram 放主机，KV 22.13M token。H20 上唯一的公开实测是 SGLang，只到估算的 0.39，H20 的速度估算按上限读。
-5. **主机内存要按 2 的幂准备。**Engram 放主机时，每个 rank 的私有 pinned 内存按 2 的幂取整，188.83 GiB 的表实际占 264 GiB。DP 大于 1 时主干默认走 /dev/shm 共享，整机只占一份、按实际大小。另一个容易漏的是主干 #62860 之后的 indexer 预留随 max-num-seqs 涨，256 条时要 6 GiB。
+1. **614 GB 里有 189 GiB 可以不进显存**。checkpoint 475.3 GiB，其中 Engram 表 188.83 GiB 是按 n-gram 哈希查表，可以整张搬到主机内存，GPU 每步只取命中的行。剩下 286.5 GiB 要进显存，TP8 时每卡 35.8 GiB。消费级卡能不能跑，先看这 286.5 GiB 除以卡数放不放得下。
+2. **非 SM100 的卡，KV 容量要按博客数字的一半算**。博客写的 890 B/token 是 SM100 的 nvfp4 格式。H20（SM90）、RTX PRO 6000 和 5090（SM120）、4090（SM89）用的是 fp8_ds_mla，每 token 1790 B。同样的显存，token 数少一半。
+3. **消费级首选 4×RTX PRO 6000 加 384 GB 内存**。主线 vLLM 要配带 flashinfer#4380 的 FlashInfer。估算 KV 8.08M token，1M 上下文并发 7.7。c1 估算 424 tok/s，社区实测 252–492；c16 估算 1421，实测 1150–1669。4090 主线不支持，只能走 SM89 分叉；8×4090 24G 放不下。
+4. **数据中心首选 8×H20-3e 141G，TP8、Engram 留显存**。估算 KV 31.79M token，主机内存 128 GB 就够。H20 算力只有 H100 的零头，但 4.0–4.8 TB/s 的带宽正好对上 decode 的需求。8×H20 96G 直接套 recipe 的 H100 模板，Engram 放主机，KV 22.13M token。H20 上唯一的公开实测是 SGLang，只到估算的 0.39，H20 的速度估算按上限读。
+5. **主机内存要按 2 的幂准备**。Engram 放主机时，每个 rank 的私有 pinned 内存按 2 的幂取整，188.83 GiB 的表实际占 264 GiB。DP 大于 1 时主干默认走 /dev/shm 共享，整机只占一份、按实际大小。另一个容易漏的是主干 #62860 之后的 indexer 预留随 max-num-seqs 涨，256 条时要 6 GiB。
 
 ![V4.1-Flash 要 614 GB 显存，消费级卡和 H20 各有一条路](assets/23-deepseek-v41-deploy/fig-01.svg)
 
 和前面各章的关系：VLLM-05 讲 KV cache 的显存账，这里是同一套算法套在 V4.1 的五种 cache 上。VLLM-06 讲 attention 后端怎么选，第 2 章是它在 SM89 / SM90 / SM120 上的结果。VLLM-11 讲 MoE 和 EP，这里的 MXFP4 MoE 后端选择是它的延伸。VLLM-13 讲投机解码，DSpark 的接受长度直接决定第 5 章的速度估算。VLLM-22 讲 DeepSeek 组件怎么进 vLLM，这一篇只关心一件事：这些组件在手上的卡能开哪些、开了以后跑多快。
 
-# 第 1 章 · 问题：614 GB 显存的账怎么算
+# 第 1 章 问题：614 GB 显存的账怎么算
 
 ## 1.1 checkpoint 的五块
 
@@ -130,7 +130,7 @@ v0.31.0 和 v0.32.0 固定预留 512 MiB。recipe 的 H100 注释按 batched × 
 
 最后三行是对账：H200 TP4 的常驻和 KV 和 recipe 实测一致，这两个数是校准用的。H100 TP8 静态 35.8 GiB，和 recipe 写的「约 36」一致。8×H200 TP4×2 的 Engram 摊到每 rank 是 23.6 GiB、每副本 94.4 GiB，和 recipe 注释一致。recipe 写 H200 约 20M token，规划器按 1790 B/token 算出 23.1M，recipe 的数是往下取整的约数。
 
-# 第 2 章 · 原理：四代架构走四套 kernel
+# 第 2 章 原理：四代架构走四套 kernel
 
 显存放得下只是第一关。V4.1 的 sparse MLA 和 MXFP4 MoE 都要专门的 kernel，每代架构选的后端不一样，有的架构主线根本没有。下面这张图是 0d6f92a 上的结果：
 
@@ -161,7 +161,7 @@ recipe 的硬件列表里 H100、H200、B200 是 verified，默认是 GB200（[r
 
 SGLang 这边，#46310 的作者在 H20-3e 上 profile 过，SGLang 在 SM90 上用的还是 V4 的旧 KV 布局，64K 上下文时 indexer 一步 9.37 ms，DeepInfer 的 SM90 移植只要 1.02 ms[[15]](https://github.com/sgl-project/sglang/issues/46310)。两边在非 SM100 卡上都还是能跑、没调透的状态。
 
-# 第 3 章 · 消费级路线：RTX PRO 6000、5090 和 4090
+# 第 3 章 消费级路线：RTX PRO 6000、5090 和 4090
 
 消费级卡没有 NVLink，卡间走 PCIe，TP 每层两次 all-reduce 的延迟比 NVLink 高两三倍。显存也小，专家放不下就要卸到主机，每步过 PCIe 读。这一章按卡型走一遍，每一档给 serve.sh 的命令、规划器的显存账和社区实测。
 
@@ -263,7 +263,7 @@ bash serve.sh rtx4090_48gx8
 
 4090 的显存带宽 1.0 TB/s，比 PRO 6000 低四成，但 8 卡的总带宽和 4×PRO 6000 差不多，c1 估算 428 tok/s。这个数字我们没有实测对照，分叉基于旧版本，按比值 0.6 读更稳。单卡 5090 用 vLLM 只剩 0.3 GiB KV，不建议。Project Maya 在 1×5090 加 128 GB 内存上用 2–3 bit 量化（178.2 GB）加 203 GB Engram mmap，262K 上下文 21–25 tok/s，llama.cpp 跑 V4-Flash 约 17 tok/s[[18]](https://dev.to/seppegadeyne/run-deepseek-v41-flash-748b-locally-with-project-maya-on-one-rtx-5090-4i4a)。量化到这个程度，精度和功能都打了折扣，和 MXFP4 原版不在一个比较口径。
 
-# 第 4 章 · 数据中心路线：H20 和 H20-3e
+# 第 4 章 数据中心路线：H20 和 H20-3e
 
 H20 的 FP8 算力只有 H100 的约 15%，但显存带宽 4.0 TB/s（H20-3e 4.8 TB/s），卡间有 NVLink。V4.1 每 token 只激活 6 个专家，decode 是读权重、读 KV，带宽占大头，H20 在这里很合适。recipe 没有 H20 档，我们从 H100 和 H200 的模板改。
 
@@ -385,7 +385,7 @@ H20 上目前没有 vLLM 的公开实测，能找到的是 SGLang 的 issue #463
 
 短上下文 SGLang 吞吐高，长上下文 DeepInfer 高，TTFT 一直是 DeepInfer 低三倍左右。SGLang 的投机解码是固定 5+1，每次验证 4.34–4.82 个 token，接受率 66.9–76.4%；DeepInfer 按置信度调度变长验证。作者没做精度评测。把 8K 那一行的 TPOT 5.562 ms 换算成 c8 吞吐是 1438.8 tok/s，按 SGLang 的接受长度 4.6 重算规划器估算是 3732，比值 0.39。这是 H20 上唯一的公开点，引擎还是 SGLang，所以第 5 章把 H20 的估算标成上限。
 
-# 第 5 章 · 估算和实测放在一起
+# 第 5 章：估算和实测放在一起
 
 ## 5.1 decode 估算怎么算
 
@@ -447,7 +447,7 @@ decode 一步要读的字节 = 稠密部分 8.73 GB / TP + 命中的专家 × 18
 
 消费级卡上，vLLM 不总是最快的。commdata2338 在 4×PRO 6000 上测 SGLang 比 vLLM 分叉慢 1.34–2.58 倍[[11]](https://github.com/commdata2338/deepseek-v4.1-flash-1017-4x-rtx-pro-6000-benchmark)，但单卡和小显存场景反过来：KTransformers 和 SGLang 的 CPU/GPU 混合方案让 CPU 参与专家计算，单卡 PRO 6000 bs1 实测 64.5 tok/s[[16]](https://github.com/andreasgru/ds41-flash-hybrid)，vLLM UVA 卸载估算只有 11。llama.cpp 和 Project Maya 靠 2–3 bit 量化把单卡 5090 跑到 21–25 tok/s[[18]](https://dev.to/seppegadeyne/run-deepseek-v41-flash-748b-locally-with-project-maya-on-one-rtx-5090-4i4a)。七牛的部署实践也走了 SGLang 加 EP 的路线[[22]](https://segmentfault.com/a/1190000048289649)。我们的判断是：4 卡以上、全部权重进显存时选 vLLM。单卡或必须大量卸载时，选 KTransformers 混合方案。只为本地试用、能接受精度损失，再用量化。
 
-# 第 6 章 · 最佳卡配置
+# 第 6 章：最佳卡配置
 
 ![按预算选卡：四档推荐和两条不推荐](assets/23-deepseek-v41-deploy/fig-07.svg)
 
@@ -469,7 +469,7 @@ decode 一步要读的字节 = 稠密部分 8.73 GB / TP + 命中的专家 × 18
 
 主机内存一栏是按 2 的幂规则算的。Engram 放主机的档位一律 384 GB 起，单卡卸载档要 768 GB。CPU 内存带宽也要看：Engram 每步按行读，UVA 走 PCIe，DDR5 多通道的服务器主板比消费级主板稳得多。
 
-# 第 7 章 · 实验：先算账，再起服务，再压测
+# 第 7 章 实验：先算账，再起服务，再压测
 
 ## 7.1 不需要 GPU 的部分
 
@@ -513,21 +513,21 @@ bash bench.sh metrics               # DSpark 接受长度 = accepted / drafts
 
 decode 的口径和 yhfgyyf、#46310 对齐（8K 输入、随机数据、ignore-eos）。拿到 Output token throughput 以后，除以第 5 章的估算得到比值。比值在 0.6 以上，说明配置和 kernel 都正常；0.4 以下先查 MoE 后端日志和接受长度。接受长度低于 3，先查 DSpark 的配置和 `draft_sample_method`。
 
-# 第 8 章 · 坑与看法
+# 第 8 章：坑与看法
 
 ## 8.1 踩过的坑
 
-**拿博客的 890 B 估容量。**这是最常见的错。8×H20 96G 套 H100 模板时，按 890 B 估 KV 是 44M token，实际只有 22M。看 vLLM 启动日志的 `GPU KV cache size`，不要看博客。
+**拿博客的 890 B 估容量**。这是最常见的错。8×H20 96G 套 H100 模板时，按 890 B 估 KV 是 44M token，实际只有 22M。看 vLLM 启动日志的 `GPU KV cache size`，不要看博客。
 
-**主机内存按表大小配。**Engram 188.83 GiB，配 256 GB 内存看着够，实际 pinned 要 264 GiB，再加 safetensors 加载时的页缓存，进程会被 OOM killer 杀掉，日志里什么都没有。按 2 的幂准备，或者开 `use_thp`，或者用 DP>1 走 /dev/shm。
+**主机内存按表大小配**。Engram 188.83 GiB，配 256 GB 内存看着够，实际 pinned 要 264 GiB，再加 safetensors 加载时的页缓存，进程会被 OOM killer 杀掉，日志里什么都没有。按 2 的幂准备，或者开 `use_thp`，或者用 DP>1 走 /dev/shm。
 
-**升级主干以后 KV 池变小。**v0.31 / v0.32 上 indexer 固定 512 MiB，主干 #62860 以后按 max-num-seqs 预留。照抄 H200 recipe 的 seqs 256，1M 上下文下 indexer 涨到 6 GiB，KV 池少 5.5 GiB/卡。max-num-seqs 按 KV 池能装下的并发设，规划器 mem 场景里的「并发」那一列就是上限。
+**升级主干以后 KV 池变小**。v0.31 / v0.32 上 indexer 固定 512 MiB，主干 #62860 以后按 max-num-seqs 预留。照抄 H200 recipe 的 seqs 256，1M 上下文下 indexer 涨到 6 GiB，KV 池少 5.5 GiB/卡。max-num-seqs 按 KV 池能装下的并发设，规划器 mem 场景里的「并发」那一列就是上限。
 
-**SM120 改了草稿数就起不来。**FlashInfer 的特化按 top_k 查表，top_k 跟着 SWA 窗口和草稿数走。默认 5 个草稿能起，改成 7 个可能就查不到表。commdata2338 用 7 个草稿是因为他们的分叉自带对应的 kernel。
+**SM120 改了草稿数就起不来**。FlashInfer 的特化按 top_k 查表，top_k 跟着 SWA 窗口和草稿数走。默认 5 个草稿能起，改成 7 个可能就查不到表。commdata2338 用 7 个草稿是因为他们的分叉自带对应的 kernel。
 
-**容器里 /dev/shm 太小。**TP4×DP2 档 Engram 默认走 /dev/shm，docker 默认 64 MB，启动时分配失败。加 `--ipc host` 最省事，Kubernetes 里要挂一个 medium: Memory 的 emptyDir。
+**容器里 /dev/shm 太小**。TP4×DP2 档 Engram 默认走 /dev/shm，docker 默认 64 MB，启动时分配失败。加 `--ipc host` 最省事，Kubernetes 里要挂一个 medium: Memory 的 emptyDir。
 
-**8 卡 PCIe 的 all-reduce。**8×PRO 6000 和 8×5090 都没有 NVLink，卡之间可能跨 CPU socket。devin-lai 的 c1 比值只有 0.54。上 8 卡消费级之前先用 nccl-tests 测一下 all-reduce 延迟，超过 50 µs 的话 TP8 的 c1 不会比 4 卡好多少。
+**8 卡 PCIe 的 all-reduce**。8×PRO 6000 和 8×5090 都没有 NVLink，卡之间可能跨 CPU socket。devin-lai 的 c1 比值只有 0.54。上 8 卡消费级之前先用 nccl-tests 测一下 all-reduce 延迟，超过 50 µs 的话 TP8 的 c1 不会比 4 卡好多少。
 
 ## 8.2 我的看法
 
@@ -539,7 +539,7 @@ decode 的口径和 yhfgyyf、#46310 对齐（8K 输入、随机数据、ignore-
 
 第四，消费级卡上 vLLM 和 KTransformers 的分界在卡数。4 卡以上、权重全进显存，vLLM 的 TP + EP + DSpark 更快，commdata2338 测出 SGLang 慢 1.34–2.58 倍。单卡或者必须大量卸载时，让 CPU 算专家比 GPU 每步从 PCIe 拉权重划算，KTransformers 快 6 倍。vLLM 的 UVA offloader 目前只做「把权重放主机、按需拉」，没有 CPU 专家计算，这块和 KTransformers 的差距是结构性的。
 
-# 第 9 章 · 起服务前的核对清单
+# 第 9 章：起服务前的核对清单
 
 ![起服务前逐条核对：从卡型到日志里的那几行](assets/23-deepseek-v41-deploy/fig-08.svg)
 

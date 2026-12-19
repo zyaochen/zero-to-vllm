@@ -6,7 +6,7 @@
 >
 > **代码**：[01-first-server](../01-first-server)，包括启动脚本 serve.sh、六步冒烟测试 smoke_test.py、启动日志解析器 parse_startup_log.py，以及一份示意日志 sample_startup.log。示意日志的每一行都按主干的 logger 格式串构造，数字按 H100 + Qwen3-8B 推算，没有拷贝某一次真实启动。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 双模型启动与旧日志分开
 
@@ -23,14 +23,14 @@ MODEL_PROFILE=moe TP=2 bash serve.sh
 python3 smoke_test.py
 ```
 
-1. **pip 装完还差一步。**还要再跑一次 `vllm download-kernels` 预取 FlashInfer 的预编译 kernel。不跑这一步，Hopper 及更新的卡首次启动会现场编译，多花几分钟，Blackwell 上最明显[[1]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)。还有一处，安装文档写的默认 CUDA 版本和代码里的不一致，以 `torch.version.cuda` 的实际输出为准。
-2. **首次启动的 90 秒里，有 41 秒花在 torch.compile 上。**第二次启动直接读编译缓存。容器部署时如果不把 `VLLM_CACHE_ROOT` 挂成卷，每次都要重新编译[[2]](https://docs.vllm.ai/en/latest/deployment/docker/)[[3]](https://vllm.ai/blog/2025-08-20-torch-compile)。
-3. **KV 容量是做减法剩下的余数，没有地方直接配置它。**先用 0.92 × 整卡显存得到总预算，再依次扣掉权重、非 torch 显存、激活峰值和 CUDA Graph 预估，剩下的才给 KV。54.84 GiB 除以每 token 144 KiB，得到 399,312 个 token。日志里的“9.75x”是按每条请求打满 40,960 token 算的，平均上下文 4K 时，同一个池子能装下大约 97 条。
-4. **单卡也是两个进程：APIServer 和 EngineCore。**TP=4 时是六个，每张卡多一个 Worker。SGLang 的进程数恰好也是 3 和 6，但分工不同：它把反分词单独放进一个进程[[4]](https://docs.vllm.ai/en/latest/design/arch_overview/)[[5]](https://arxiv.org/abs/2312.07104)。排查卡死时，py-spy 要对准哪个 pid，取决于你清楚哪个进程在做什么。
-5. **从 SGLang 迁移过来，最容易在三个口径上出错。**vLLM 的 0.92 圈的是整张卡，SGLang 的 mem_fraction_static 只圈权重和 KV。推理段字段 vLLM 叫 `reasoning`，SGLang 叫 `reasoning_content`。`/health` 在 vLLM 里只检查引擎进程是否还活着，在 SGLang 里会真实生成一个 token[[6]](https://docs.sglang.io/docs/advanced_features/server_arguments)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py)。
-6. **启动失败基本落在四类报错里，每一类对应一个不同的旋钮。**分别是：卡上空闲显存不够、权重加激活已经吃满预算、KV 装不下一条最长的请求、引擎在 600 秒内没有就绪。parse_startup_log.py 能识别这四类，并以退出码 1 结束，可以直接接进部署流水线。
+1. **pip 装完还差一步**。还要再跑一次 `vllm download-kernels` 预取 FlashInfer 的预编译 kernel。不跑这一步，Hopper 及更新的卡首次启动会现场编译，多花几分钟，Blackwell 上最明显[[1]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)。还有一处，安装文档写的默认 CUDA 版本和代码里的不一致，以 `torch.version.cuda` 的实际输出为准。
+2. **首次启动的 90 秒里，有 41 秒花在 torch.compile 上**。第二次启动直接读编译缓存。容器部署时如果不把 `VLLM_CACHE_ROOT` 挂成卷，每次都要重新编译[[2]](https://docs.vllm.ai/en/latest/deployment/docker/)[[3]](https://vllm.ai/blog/2025-08-20-torch-compile)。
+3. **KV 容量是做减法剩下的余数，没有地方直接配置它**。先用 0.92 × 整卡显存得到总预算，再依次扣掉权重、非 torch 显存、激活峰值和 CUDA Graph 预估，剩下的才给 KV。54.84 GiB 除以每 token 144 KiB，得到 399,312 个 token。日志里的“9.75x”是按每条请求打满 40,960 token 算的，平均上下文 4K 时，同一个池子能装下大约 97 条。
+4. **单卡也是两个进程：APIServer 和 EngineCore**。TP=4 时是六个，每张卡多一个 Worker。SGLang 的进程数恰好也是 3 和 6，但分工不同：它把反分词单独放进一个进程[[4]](https://docs.vllm.ai/en/latest/design/arch_overview/)[[5]](https://arxiv.org/abs/2312.07104)。排查卡死时，py-spy 要对准哪个 pid，取决于你清楚哪个进程在做什么。
+5. **从 SGLang 迁移过来，最容易在三个口径上出错**。vLLM 的 0.92 圈的是整张卡，SGLang 的 mem_fraction_static 只圈权重和 KV。推理段字段 vLLM 叫 `reasoning`，SGLang 叫 `reasoning_content`。`/health` 在 vLLM 里只检查引擎进程是否还活着，在 SGLang 里会真实生成一个 token[[6]](https://docs.sglang.io/docs/advanced_features/server_arguments)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py)。
+6. **启动失败基本落在四类报错里，每一类对应一个不同的旋钮**。分别是：卡上空闲显存不够、权重加激活已经吃满预算、KV 装不下一条最长的请求、引擎在 600 秒内没有就绪。parse_startup_log.py 能识别这四类，并以退出码 1 结束，可以直接接进部署流水线。
 
-# 第 1 章 · 问题：先把版本装对
+# 第 1 章 问题：先把版本装对
 
 vLLM 的安装是三方对齐：wheel 里预编译 kernel 用的 CUDA 版本、torch 用的 CUDA 版本、驱动支持的最高 CUDA 版本。三者有一处不匹配，可能根本 import 不了，也可能顺利启动，但首启时在后台悄悄编译好几分钟。下面三种装法最后都汇到 `vllm serve`，区别在于谁替你完成这次对齐。
 
@@ -69,7 +69,7 @@ python -c "import vllm; print(vllm.__version__)"
 
 > 💡 **常见误区**：把“首启慢”归咎于模型太大。先 grep 一下有没有 FlashInfer 现场编译的警告。在 Blackwell 上，这一步能比加载权重还慢，这时用 `vllm download-kernels --dry-run` 看看会装什么，比盯着进度条等有用得多。
 
-# 第 2 章 · 原理：启动的 90 秒里发生了什么
+# 第 2 章 原理：启动的 90 秒里发生了什么
 
 ## 2.1 时间线：每一段都留下一行可以 grep 的字
 
@@ -128,7 +128,7 @@ world_size 为 1 时，执行器默认是 `uni`（[uniproc_executor.py](https://
 
 > 💡 **常见误区**：服务卡住时对 APIServer 的 pid 跑 py-spy，看到它停在 `await` 上，就断定是引擎死锁了。APIServer 本来就是在 await 引擎的输出。应该先 `ps -ef | grep VLLM::` 找到 EngineCore（多卡时是 Worker_TPn）的 pid，再对那个 pid 跑 `py-spy dump`。
 
-# 第 3 章 · 源码走读：一条 vllm serve 经过哪些函数
+# 第 3 章 源码走读：一条 vllm serve 经过哪些函数
 
 这一章沿着第 2 章的时间线走一遍源码。每一步只关心三件事：在哪个文件、做了什么、在日志里留下了哪一行。函数名都是主干上实际存在的，可以直接 grep，行号随版本变化，这里不写。
 
@@ -184,7 +184,7 @@ vllm serve Qwen/Qwen3-8B
 
 有三处行为和 SGLang 不同，上线前必须清楚。**健康检查**：vLLM 的 `/health` 只调用 `check_health`，看引擎是否处于 errored 状态，处于 errored 就返回 503，整个过程不做前向；SGLang 的 `/health` 会真实生成一个 token[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py)，更能反映服务是否真的可用，但每次探活都要占一个调度槽。**鉴权**：`--api-key`（优先级高于环境变量 `VLLM_API_KEY`）只保护以 `/v1`、`/v2`、`/inference`、`/cohere` 开头的路径（[authenticate.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/serve/middleware/authenticate.py)），`/health` 和 `/metrics` 不受保护，所以公网部署时要在网关上把 `/metrics` 挡掉。**看门狗**：`watchdog_loop` 每 5 秒检查一次引擎，发现引擎已经死掉就主动结束 server，让 K8s 能够重启 Pod；只有设置 `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH=1` 时才保留进程，留给排查用。
 
-# 第 4 章 · 动手：起服务、冒烟、对账、二次启动
+# 第 4 章 动手：起服务、冒烟、对账、二次启动
 
 ## 4.1 起服务
 
@@ -251,7 +251,7 @@ MODEL_PROFILE=dense TP=2 bash serve.sh \
 # startup plan 与混合状态恢复另行验证，本处不默认启用。
 ```
 
-# 第 5 章 · 调参与误区：默认值从哪来，换卡为什么会变
+# 第 5 章 调参与误区：默认值从哪来，换卡为什么会变
 
 ## 5.1 默认批大小按卡分档
 
@@ -279,7 +279,7 @@ vLLM 把推理段放在 `message.reasoning`（流式时是 `delta.reasoning`）�
 
 > 💡 **常见误区**：拿 SGLang 的默认端口 30000 写探活和网关配置，切到 vLLM 之后全部探活失败。vLLM 默认端口是 8000。另一个高频问题是没开 `--enable-auto-tool-choice` 就发 `tool_choice: auto` 的请求，这时返回 400，报错原文是 `"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set`，跟模型会不会调工具没有关系。
 
-# 第 6 章 · 启动失败与上线前核对
+# 第 6 章：启动失败与上线前核对
 
 ![启动失败先找最后一条 ERROR：四类报错各对应一个不同的旋钮](assets/01-first-server/fig-10.svg)
 

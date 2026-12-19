@@ -6,7 +6,7 @@
 >
 > **代码**：[12-quantization](../12-quantization)。sim_quant_mem.py 只依赖标准库，按源码复刻了这些内容：每种格式每参数的字节数，四个模型在 H100 / H200 上的权重与 KV 余量，13 种常用 KV dtype 的每 token 字节（含 TurboQuant 槽位和首尾层保护、DeepSeek 稀疏 MLA 布局），`kernels/linear/__init__.py` 的候选列表与 `is_supported` / `can_implement` 判断（SM75 到 SM120），`--linear-backend` 的过滤与回退，TP 切分后 group / block 的对齐，FP8 KV 的 ITL 直线与盈亏点，以及 SGLang 的参数换算。test_sim_quant_mem.py 有 14 个单测。quant_matrix.md 是源码行号和参数对照表。gpu_quant_eval.sh 按 MODEL_PROFILE=dense/moe 选择双模型基座，默认 TP=2、上下文 8192；它提供格式对照、完整日志、随机压测和 GSM8K 评测入口，硬件容量与当前版本支持须另行核对。文中的字节、token 和盈亏点保留 sim_quant_mem.py 的历史模拟假设，kernel 候选按所标源码版本解释，不能当作双模型 GPU 实测结果。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 量化必须保持基座一致
 
@@ -16,17 +16,17 @@
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **推理里的量化先是显存问题，然后才是算力问题。**decode 每步要把全部权重从 HBM 读一遍，batch 小时线性层是带宽瓶颈，权重字节减半，这一步的时间就接近减半。省下的显存全部变成 KV：Llama-3.1-70B 在 H100 TP8 上，AWQ 比 BF16 每卡多放 24% 的 token；DeepSeek-V3 在 8×H200 上，FP8 block 换成 NVFP4，KV 从 61.6 万 token 涨到 114.2 万。
-2. **4 bit 格式之间的差别在 scale。**GPTQ g128 每参数 0.516 字节，AWQ 多一个 4 bit 零点到 0.520，MXFP4 每 32 个值一个 E8M0 scale 到 0.531，NVFP4 每 16 个值一个 E4M3 scale 到 0.5625。NVFP4 多花 6% 的字节换更细的 scale 和非 2 的幂次的缩放。
-3. **vLLM 的量化是线性层上的插件。**每个 `LinearBase` 构造时向 `QuantizationConfig` 要一个 `quant_method`，之后只有三个钩子：`create_weights` 建参数，`process_weights_after_loading` 把 checkpoint 的布局改成 kernel 要的布局，`apply` 前向时调 kernel。模型代码不知道下面是 FP8 还是 INT4。
-4. **kernel 是按候选列表的顺序选出来的。**每种量化有一张有序的候选表，按顺序问 `is_supported()`（硬件、库）和 `can_implement()`（形状、group、激活），第一个通过的胜出。SM90 上 Humming 会被挪到 Marlin 前面。所以同一份 AWQ 权重在 A100 上走 Marlin，在 H100 上走 Machete，N 不是 128 的倍数时又落到 Humming。
-5. **`--linear-backend` 只起过滤作用。**指定的后端在某种线性层上没有 kernel，就打一条 WARNING 回退到 auto，不会启动失败。要知道实际用了哪个，只能看日志里每种线性层第一次选中时打的 “Using X for …”。
+1. **推理里的量化先是显存问题，然后才是算力问题**。decode 每步要把全部权重从 HBM 读一遍，batch 小时线性层是带宽瓶颈，权重字节减半，这一步的时间就接近减半。省下的显存全部变成 KV：Llama-3.1-70B 在 H100 TP8 上，AWQ 比 BF16 每卡多放 24% 的 token；DeepSeek-V3 在 8×H200 上，FP8 block 换成 NVFP4，KV 从 616k token 涨到 114.2 万。
+2. **4 bit 格式之间的差别在 scale**。GPTQ g128 每参数 0.516 字节，AWQ 多一个 4 bit 零点到 0.520，MXFP4 每 32 个值一个 E8M0 scale 到 0.531，NVFP4 每 16 个值一个 E4M3 scale 到 0.5625。NVFP4 多花 6% 的字节换更细的 scale 和非 2 的幂次的缩放。
+3. **vLLM 的量化是线性层上的插件**。每个 `LinearBase` 构造时向 `QuantizationConfig` 要一个 `quant_method`，之后只有三个钩子：`create_weights` 建参数，`process_weights_after_loading` 把 checkpoint 的布局改成 kernel 要的布局，`apply` 前向时调 kernel。模型代码不知道下面是 FP8 还是 INT4。
+4. **kernel 是按候选列表的顺序选出来的**。每种量化有一张有序的候选表，按顺序问 `is_supported()`（硬件、库）和 `can_implement()`（形状、group、激活），第一个通过的胜出。SM90 上 Humming 会被挪到 Marlin 前面。所以同一份 AWQ 权重在 A100 上走 Marlin，在 H100 上走 Machete，N 不是 128 的倍数时又落到 Humming。
+5. **`--linear-backend` 只起过滤作用**。指定的后端在某种线性层上没有 kernel，就打一条 WARNING 回退到 auto，不会启动失败。要知道实际用了哪个，只能看日志里每种线性层第一次选中时打的 “Using X for …”。
 6. **TP 会把量化权重切坏。**`RowParallelLinear` 按 K 切，每卡的 K 必须整除 group_size 或 block_k。Qwen2.5-72B 的 intermediate 29568 在 TP2 起就切不齐，官方量化版补零到 29696；DeepSeek-V3 的 FP8 block 权重到 TP32 就切不齐，超过 16 卡要用 DP + EP。
-7. **KV cache 压到 4 bit 能放 3.3 倍以上的 token，但只有 FP8 让注意力本身变快。**vLLM 有 22 种 KV dtype。FP8 把 QK 和 SV 两个矩阵乘也放到 FP8 上算；TurboQuant 只压存储，读出来解压回 BF16 再算，所以吞吐比 BF16 低。TurboQuant 首尾各 2 层保持 BF16，4bit_nc 的整体压缩比只有 2.82x，低于槽位的 3.82x。
-8. **FP8 KV 的速度收益有盈亏点。**FP8 的 ITL 斜率是 BF16 的 54%，截距更高，Llama-3.1-8B 在 H100 上要过 7000 token 才比 BF16 快，在 B200 上是 3623 token。Hopper 上 FP8 注意力曾经因为累加精度把 128k 大海捞针从 91% 打到 13%，两级累加修好后回到 89%。默认 scale 是 1.0，没有校准，日志会打一条 WARNING。
-9. **SGLang 和 vLLM 的参数名已经分叉。**同一个 `--quantization fp8`，vLLM 报错，SGLang 在线量化。SGLang 的 FP8 / FP4 GEMM 后端用 `--fp8-gemm-backend` 和 `--fp4-gemm-backend` 分开指定。KV dtype vLLM 22 个，SGLang 8 个。迁移部署时要逐个参数对照，不能照抄。
+7. **KV cache 压到 4 bit 能放 3.3 倍以上的 token，但只有 FP8 让注意力本身变快**。vLLM 有 22 种 KV dtype。FP8 把 QK 和 SV 两个矩阵乘也放到 FP8 上算；TurboQuant 只压存储，读出来解压回 BF16 再算，所以吞吐比 BF16 低。TurboQuant 首尾各 2 层保持 BF16，4bit_nc 的整体压缩比只有 2.82x，低于槽位的 3.82x。
+8. **FP8 KV 的速度收益有盈亏点**。FP8 的 ITL 斜率是 BF16 的 54%，截距更高，Llama-3.1-8B 在 H100 上要过 7000 token 才比 BF16 快，在 B200 上是 3623 token。Hopper 上 FP8 注意力曾经因为累加精度把 128k 大海捞针从 91% 打到 13%，两级累加修好后回到 89%。默认 scale 是 1.0，没有校准，日志会打一条 WARNING。
+9. **SGLang 和 vLLM 的参数名已经分叉**。同一个 `--quantization fp8`，vLLM 报错，SGLang 在线量化。SGLang 的 FP8 / FP4 GEMM 后端用 `--fp8-gemm-backend` 和 `--fp4-gemm-backend` 分开指定。KV dtype vLLM 22 个，SGLang 8 个。迁移部署时要逐个参数对照，不能照抄。
 
-# 第 1 章 · 量化省的是字节：位宽、scale 和粒度
+# 第 1 章 量化省的是字节：位宽、scale 和粒度
 
 ![4 bit 格式之间只差 scale：每参数 0.516 到 0.5625 字节](assets/12-quantization/fig-01.svg)
 
@@ -67,7 +67,7 @@ INT4 格式按 group 存 scale。GPTQ g128 对称量化，每 128 个参数一�
 
 embedding、lm_head、MoE 的 gate 通常不量化。模拟器按这个口径算整个模型：DeepSeek-V3 的 BF16 是 1249.9 GiB，FP8 block 626.9 GiB，正好一半；NVFP4 354.2 GiB，比 FP8 再少 43%。Llama-3.1-8B 从 15.0 GiB 降到 AWQ 的 5.3 GiB，压缩比只有 2.8 倍，到不了 4 倍，因为 128K 词表的 embedding 和 lm_head 一共约 2 GiB 仍是 BF16，小模型里它们的占比高。
 
-# 第 2 章 · 放得下：省下的每个 GiB 都变成 KV
+# 第 2 章 放得下：省下的每个 GiB 都变成 KV
 
 ![权重省下的每个 GiB 都变成 KV：70B 在 H100 TP8 上 AWQ 多放 24% token](assets/12-quantization/fig-02.svg)
 
@@ -132,7 +132,7 @@ DeepSeek-V3 是 MoE 模型里最典型的例子。BF16 在 8×H200 上根本放�
 
 容量涨了，速度未必跟着涨。W4A16 在大 batch 下要在寄存器里解压，解压开销会吃掉带宽收益，MARLIN 论文测到 batch 64 到 128 时加速比逐渐下降[[1]](https://arxiv.org/abs/2408.11743)。Machete 博客给出的端到端数字是 4 bit Llama-3.1-70B 单卡 H100，高请求率下输入吞吐几何平均提升 29%、输出 32%，405B 四卡提升 42%[[9]](https://neuralmagic.com/blog/introducing-machete-a-mixed-input-gemm-kernel-optimized-for-nvidia-hopper-gpus/)，比权重字节的 4 倍小得多。所以选格式先问瓶颈：显存放不下或 KV 不够，任何 4 bit 都能救；要的是大 batch 的吞吐，看卡上有没有对应的低精度 Tensor Core，Hopper 上是 FP8，Blackwell 上是 FP8 和 FP4。
 
-# 第 3 章 · 接入：quant_method 的三个钩子
+# 第 3 章 接入：quant_method 的三个钩子
 
 ![量化方法是线性层上的一个插件：建权重、加载后改布局、前向时调 kernel，三个钩子](assets/12-quantization/fig-03.svg)
 
@@ -169,7 +169,7 @@ BF16 checkpoint 加载时量化成 FP8，以前写 `--quantization fp8`。0d6f92
 
 KV cache 的 scale 走同一套机制。`BaseKVCacheMethod`（[kv_cache.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/quantization/kv_cache.py) 45 行）给注意力层建 `q_scale`、`k_scale`、`v_scale`、`prob_scale`，初值 -1.0 表示无效；加载后 checkpoint 里有就用，没有就用 1.0 并打 “Using KV cache scaling factor 1.0 for fp8_e4m3”（110–162 行）。第 8 章会回到这个 1.0。
 
-# 第 4 章 · kernel 选择：同一份权重，换一张卡就换一个 kernel
+# 第 4 章 kernel 选择：同一份权重，换一张卡就换一个 kernel
 
 ![同一份量化权重，换一张卡就换一个 kernel](assets/12-quantization/fig-04.svg)
 
@@ -292,7 +292,7 @@ Humming 博客给了一组和现有 kernel 的对比[[12]](https://vllm.ai/blog/
 
 这组数字说明了两件事。一是同一种格式换 kernel 的差距可以比换格式还大，SM90 把 Humming 挪到 Marlin 前就是因为这个。二是 W4A8 是 Hopper 上一个实用的折中：权重 4 bit 省显存和带宽，激活 8 bit 用 FP8 Tensor Core 算，比 W4A16 在大 batch 下解压回 BF16 更快。
 
-# 第 5 章 · --linear-backend：过滤器和回退
+# 第 5 章 --linear-backend：过滤器和回退
 
 ![--linear-backend 是过滤器：没有匹配就 WARNING 并回退 auto](assets/12-quantization/fig-05.svg)
 
@@ -333,7 +333,7 @@ B200 上指定 `flashinfer_cutedsl`，只有 NVFP4 W4A4 命中，另外三种线
 
 实际用法有两种。排查精度问题时，`--linear-backend marlin` 把能换的全部换成 Marlin，Marlin 覆盖面最广、实现最老，是一个稳定的参照；比较两个 kernel 时，用 `linear_backend_per_quant` 只换一种层，其他保持 auto，避免把别的层也拖进来。不管哪种，都要 grep 日志里的 “Using X for” 和 “has no kernel”，确认改动真的生效了。
 
-# 第 6 章 · TP 切分：量化权重切不齐就起不来
+# 第 6 章 TP 切分：量化权重切不齐就起不来
 
 ![Qwen2.5-72B 的 29568 在 TP2 起切不齐，量化版补到 29696](assets/12-quantization/fig-06.svg)
 
@@ -380,7 +380,7 @@ DeepSeek-V3 的专家 intermediate 是 2048，稠密 MLP 是 18432。TP16 时每
 
 Llama-3.1-70B 的 28672 = 224 × 128，到 TP16 都切得齐。Machete 还要求 K % 64、N % 128，不满足不报错，而是跳到下一个 kernel，第 4 章 AWQ N = 8200 落到 Humming 就是这个情况。所以 TP 对齐问题有两种表现：group / block 切不齐直接启动失败；kernel 的形状偏好不满足，换一个慢一点的 kernel，没有报错，只有日志里的 kernel 名变了。
 
-# 第 7 章 · KV cache 量化：22 种 dtype 的字节账
+# 第 7 章 KV cache 量化：22 种 dtype 的字节账
 
 ![KV 压到 4 bit 能放 3.5 倍以上的 token，但只有 FP8 让注意力本身也变快](assets/12-quantization/fig-07.svg)
 
@@ -434,7 +434,7 @@ vLLM 博客对 TurboQuant 做了第一次系统评测[[15]](https://vllm.ai/blog
 
 在本节对比负载下，KV 不够、排队严重时，TurboQuant 4bit_nc 以额外解码开销换取容量，可能压低排队造成的长尾 TTFT；KV 充足时，这部分开销未必能被抵消。FP8 能减少 KV 存储，但速度收益受硬件、注意力后端和上下文长度影响。第 8 章给出的盈亏点只适用于对应测试配置，不能据此认定 FP8 在所有负载下都更快。
 
-# 第 8 章 · FP8 KV：盈亏点和精度
+# 第 8 章 FP8 KV：盈亏点和精度
 
 ![FP8 KV 短上下文不赚：8B @ H100 过 7000 token 才比 BF16 快](assets/12-quantization/fig-08.svg)
 
@@ -489,7 +489,7 @@ vLLM 里 scale 只从 checkpoint 读（第 3 章的 `BaseKVCacheMethod`）。没
 | FlashMLA 等非常规后端 | 先测，精度系统性下移就校准 | Kimi-K2.5 在 H200 上的结果 |
 | KV 严重不够、排队长 | TurboQuant 4bit_nc | 容量最多 3.4 倍，吞吐降 40%\~52% |
 
-# 第 9 章 · 对照 SGLang，动手核对
+# 第 9 章：对照 SGLang，动手核对
 
 ![同一个 --quantization fp8：vLLM 报错，SGLang 在线量化](assets/12-quantization/fig-09.svg)
 

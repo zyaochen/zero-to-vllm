@@ -6,7 +6,7 @@
 >
 > **代码**：[03-bench](../03-bench)。bench.sh 是一组固定好的 `vllm bench serve` 参数，每个点前后各抓一次 `/metrics`。sim_goodput.py 前半部分逐行照抄 `calculate_metrics`，可以用 `--save-detailed` 的 JSON 重算并核对。后半部分是一个只依赖标准库的连续批处理模拟器，文中不标“实测”的曲线都出自它。模拟器只为展示指标的形状，绝对值以真机为准。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 双模型压测先固定实验条件
 
@@ -23,17 +23,17 @@ MODEL_PROFILE=moe bash bench.sh smoke
 ```
 
 1. **TTFT 有三个起点。**`vllm bench serve` 从客户端发出 HTTP 请求开始计时，Prometheus 的 `vllm:time_to_first_token_seconds` 从前端收到请求开始计时，`--enable-per-request-metrics` 返回的 `time_to_first_token_ms` 从请求被调度开始计时。三者之间差的是网络、tokenize 和排队，排队时间可以从几毫秒涨到几十秒[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)[[2]](https://docs.vllm.ai/en/latest/features/per_request_metrics/)。
-2. **TPOT 是先按请求平均、再取分位；ITL 是把所有间隔混在一起取分位。**一条请求连续卡顿五次、每次 248 ms，它的 TPOT 只有 18.5 ms，全体 p99 TPOT 20.5 ms，用户却实实在在等了 1.24 秒。投机解码时情况反过来：一个 chunk 里有多个 token 但只记一个 ITL，这时 ITL 偏高，TPOT 才是准的[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。
-3. **开环压测看服务端的极限，闭环压测看给定并发下的体验。**开环（`--request-rate`）超过天花板后 TTFT 会无限增长；闭环（`--max-concurrency`）的排队发生在客户端的 Semaphore 里，不计入 TTFT。闭环报告“TTFT 只有 200 ms”时，要同时看客户端排队时间。
-4. **goodput 往往在某个点断崖式下跌，不会缓慢下降。**模拟器里 c=64 时 goodput 是 18.48 req/s，c=128 时只剩 2.50：TPOT 均值越过 40 ms 的那一刻，几乎所有请求同时不达标。所以只报吞吐、不报 goodput 的压测，选出来的工作点往往在悬崖边上[[3]](https://arxiv.org/abs/2401.09670)[[4]](https://arxiv.org/abs/2410.14257)。
-5. **SGLang 和 vLLM 的 bench 默认值几乎都不一样。**输出长度默认 1024 对 128，ignore-eos 默认开对默认关，seed 42 对 0，温度 0 对不设，warmup 1 对 0；ITL 遇到合并的 chunk 时，SGLang 按 token 数拆开，vLLM 记一个间隔。两边的数字要对比，先把这五个参数对齐[[5]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/benchmark/serving.py)。
-6. **Prometheus 的 ITL 直方图最小桶是 10 ms。**Qwen3-8B 在 H100 上 decode 一步约 7.8 ms，全部落在第一个桶里，从 Grafana 上算出来的 p50 基本是插值出来的。要看细粒度，用 `--custom-histogram-buckets` 加桶，每多一个桶就多一条时间序列。
+2. **TPOT 是先按请求平均、再取分位；ITL 是把所有间隔混在一起取分位**。一条请求连续卡顿五次、每次 248 ms，它的 TPOT 只有 18.5 ms，全体 p99 TPOT 20.5 ms，用户却实实在在等了 1.24 秒。投机解码时情况反过来：一个 chunk 里有多个 token 但只记一个 ITL，这时 ITL 偏高，TPOT 才是准的[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。
+3. **开环压测看服务端的极限，闭环压测看给定并发下的体验**。开环（`--request-rate`）超过天花板后 TTFT 会无限增长；闭环（`--max-concurrency`）的排队发生在客户端的 Semaphore 里，不计入 TTFT。闭环报告“TTFT 只有 200 ms”时，要同时看客户端排队时间。
+4. **goodput 往往在某个点断崖式下跌，不会缓慢下降**。模拟器里 c=64 时 goodput 是 18.48 req/s，c=128 时只剩 2.50：TPOT 均值越过 40 ms 的那一刻，几乎所有请求同时不达标。所以只报吞吐、不报 goodput 的压测，选出来的工作点往往在悬崖边上[[3]](https://arxiv.org/abs/2401.09670)[[4]](https://arxiv.org/abs/2410.14257)。
+5. **SGLang 和 vLLM 的 bench 默认值几乎都不一样**。输出长度默认 1024 对 128，ignore-eos 默认开对默认关，seed 42 对 0，温度 0 对不设，warmup 1 对 0；ITL 遇到合并的 chunk 时，SGLang 按 token 数拆开，vLLM 记一个间隔。两边的数字要对比，先把这五个参数对齐[[5]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/benchmark/serving.py)。
+6. **Prometheus 的 ITL 直方图最小桶是 10 ms**。Qwen3-8B 在 H100 上 decode 一步约 7.8 ms，全部落在第一个桶里，从 Grafana 上算出来的 p50 基本是插值出来的。要看细粒度，用 `--custom-histogram-buckets` 加桶，每多一个桶就多一条时间序列。
 
-# 第 1 章 · 四个延迟指标，各从哪里算起
+# 第 1 章：四个延迟指标，各从哪里算起
 
 VLLM-01 用一条 curl 验证了服务能用，VLLM-02 算出了每步 decode 的理论下限。现在换成一千条请求，问题就从“能不能跑”变成“跑得怎么样”。业界报告几乎都用同四个名字：TTFT（Time To First Token）、TPOT（Time Per Output Token）、ITL（Inter-Token Latency）、E2EL（End-to-End Latency）。名字是统一的，但每个数从哪一刻开始计时、怎么聚合，取决于是谁量的。
 
-先说结论：**客户端量到的是用户体验，服务端量到的是引擎行为，两者之差就是网络、HTTP 层和排队。**下图是同一条请求在三套计时下的起止点。
+先说结论：**客户端量到的是用户体验，服务端量到的是引擎行为，两者之差就是网络、HTTP 层和排队**。下图是同一条请求在三套计时下的起止点。
 
 ![同一条请求，客户端、服务端、逐请求 metrics 各量各的 TTFT，起点都不一样](assets/03-bench/fig-01.svg)
 
@@ -67,11 +67,11 @@ e2els.append(outputs[i].latency)
 
 vLLM 的 Benchmark CLI 文档专门讨论过这个问题：普通 decode 每个 chunk 一个 token，ITL 和 TPOT 很接近；文档示例里 mean TPOT 7.91 ms、mean ITL 7.74 ms[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。出问题的是两种情况。
 
-**第一种是卡顿。**sim_goodput.py --demo-itl 在第 20 个请求处插入一条 32K token 的 prompt。chunked prefill 让它每步吃满 8192 token 的预算，正在 decode 的请求 17 因此连续 5 步、每步等 248 ms。按 TPOT 的算法，这 1.24 秒被摊到 127 个间隔上，TPOT 是 18.5 ms，在 40 ms 的 SLO 内，这条请求算 good。ITL 列表里则留下 5 个 247.9 ms，p99 ITL 是 32.8 ms，max 才看得出来。
+**第一种是卡顿**。sim_goodput.py --demo-itl 在第 20 个请求处插入一条 32K token 的 prompt。chunked prefill 让它每步吃满 8192 token 的预算，正在 decode 的请求 17 因此连续 5 步、每步等 248 ms。按 TPOT 的算法，这 1.24 秒被摊到 127 个间隔上，TPOT 是 18.5 ms，在 40 ms 的 SLO 内，这条请求算 good。ITL 列表里则留下 5 个 247.9 ms，p99 ITL 是 32.8 ms，max 才看得出来。
 
 ![连续五次 248 ms 的卡顿，摊进 TPOT 只剩 18.5 ms：TPOT 看平均，ITL 看卡顿](assets/03-bench/fig-02.svg)
 
-**第二种是一个 chunk 带多个 token。**投机解码一次接受 3 个 token 时，服务端把它们放在一个 chunk 里推出。文档的例子：TTFT 100 ms、E2EL 180 ms、5 个 token 分两个 chunk，两个 ITL 都是 40 ms，mean ITL 40 ms；TPOT = (180 − 100) / (5 − 1) = 20 ms[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。这时 ITL 偏高，TPOT 才反映每个 token 的真实开销。`--stream-interval` 大于 1 时也一样，服务端攒够 N 个 token 才推一次（[scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/scheduler.py) 里 `stream_interval` 默认 1）。
+**第二种是一个 chunk 带多个 token**。投机解码一次接受 3 个 token 时，服务端把它们放在一个 chunk 里推出。文档的例子：TTFT 100 ms、E2EL 180 ms、5 个 token 分两个 chunk，两个 ITL 都是 40 ms，mean ITL 40 ms；TPOT = (180 − 100) / (5 − 1) = 20 ms[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。这时 ITL 偏高，TPOT 才反映每个 token 的真实开销。`--stream-interval` 大于 1 时也一样，服务端攒够 N 个 token 才推一次（[scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/scheduler.py) 里 `stream_interval` 默认 1）。
 
 > 💡 **报告怎么写**：TPOT 用来说明“平均每个 token 多快”，配合 SLO 判断请求是否 good；ITL 的 p99 和 max 用来说明“有没有卡顿”。开了投机解码或 stream_interval 的对比实验，用 TPOT 和输出吞吐，不用 ITL。
 
@@ -81,7 +81,7 @@ vLLM 的 Benchmark CLI 文档专门讨论过这个问题：普通 decode 每个 
 
 vllm bench serve 用 openai、vllm、openai-chat 三个后端时，会把这两个字段读进 `server_queue_times` 和 `server_ttfts`（[endpoint_request_func.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/benchmarks/lib/endpoint_request_func.py)）。客户端 TTFT 减去 server_queue_time 再减去 server_ttft，差值就是网络加 tokenize 加 detokenize 的开销，这是定位“客户端 TTFT 比服务端日志高一截”最直接的办法。
 
-# 第 2 章 · 开环、闭环与突发度
+# 第 2 章：开环、闭环与突发度
 
 压测工具发请求的方式有两种。开环（open loop）按预先生成的到达时间表发，不管服务端处理完没有；闭环（closed loop）维持固定数量的在途请求，完成一条再补一条。vllm bench serve 两种都支持：`--request-rate` 控制到达速率，`--max-concurrency` 是一个 asyncio Semaphore，两个参数可以同时设置。
 
@@ -134,7 +134,7 @@ output.client_queue_time = output.start_time - request_arrival_time
 
 这说明只报平均速率的压测是不完整的。线上流量通常比泊松过程更扎堆（定时任务、批量调用、上游重试），用 b=1 压出来的 p99 会偏乐观。如果有线上 trace，用 `--dataset-name custom` 或 trace 回放更准；没有的话，至少在 b=0.5 下再跑一次。
 
-# 第 3 章 · goodput：满足 SLO 的吞吐
+# 第 3 章 goodput：满足 SLO 的吞吐
 
 吞吐只回答“一秒处理多少”，不管这些请求处理得好不好。DistServe 提出用 goodput 作为优化目标：在满足 SLO 达成率的前提下，每张 GPU 能承受的最大请求速率[[3]](https://arxiv.org/abs/2401.09670)。这个想法已经被各家 bench 工具接受，只是实现成了不同的口径。
 
@@ -168,7 +168,7 @@ DistServe 的 per-GPU goodput 需要扫 rate：找出达成率不低于目标（
 
 所以选工作点时要在悬崖左侧留余量。工程上的做法是：先扫出 goodput 最高的 c，再往回退一档，用开环在对应 rate 下复测 p99。Sarathi-Serve 的 chunked prefill 正是为了把 TPOT 稳定下来，让这个悬崖不那么陡[[8]](https://arxiv.org/abs/2403.02310)，VLLM-06 会展开讲。
 
-# 第 4 章 · 服务端怎么看：五个时间戳与 Prometheus
+# 第 4 章 服务端怎么看：五个时间戳与 Prometheus
 
 客户端的数字告诉你“慢”，服务端的数字告诉你“为什么慢”。vLLM 的请求级延迟全部来自五个时间戳：前端的 `arrival_time`，以及 EngineCore 记录的 `queued_ts`、`scheduled_ts`、`first_token_ts`、`last_token_ts`。前者是墙钟时间，后四个是 EngineCore 进程里的单调时钟，所以 TTFT 和 E2E 从 arrival 算，其余几段只在 EngineCore 内部做差（[stats.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/stats.py)）[[9]](https://docs.vllm.ai/en/latest/design/metrics/)。
 
@@ -210,7 +210,7 @@ MODEL_PROFILE=dense TP=2 bash ../01-first-server/serve.sh \
 
 > 💡 **压测时用差值**：Prometheus 指标是累计值。bench.sh 在每个压测点前后各抓一次 `/metrics`，两次相减才是这一轮的分布。直接看压测结束后的快照，会把预热和上一轮的数据混进来。
 
-# 第 5 章 · 和 SGLang 的 bench 对照
+# 第 5 章：和 SGLang 的 bench 对照
 
 拿 vLLM 和 SGLang 的压测结果对比，是 AI infra 工作里最常见的需求之一，也是最容易出错的。两个工具的命令行参数名字大多相同，默认值却几乎都不同。下表对比 `vllm bench serve` 和 `python -m sglang.benchmark.serving`[[5]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/benchmark/serving.py)：
 
@@ -235,7 +235,7 @@ vLLM 的吞吐是总 token 数除以从第一条请求发出到最后一条完�
 
 ![不设并发闸门时，全程吞吐被头尾稀释；SGLang 的稳态窗口只算并发 ≥ 90% 峰值的那一段](assets/03-bench/fig-09.svg)
 
-模拟器里不设并发闸门时，全程输出吞吐 2,859 tok/s，稳态窗口 [0, 17.7] 秒内只有 2,390 tok/s，窗口里完整跑完的请求只有 104 条。差异的方向可能和直觉相反：这个窗口正好是 1000 条请求同时在 prefill、KV 被挤满的阶段。c=64 和 c=256 的闭环里，两种口径只差 2% 左右（2,447 对 2,406，3,141 对 3,084）。结论是：**闭环压测的全程吞吐已经足够稳定；只有 rate=inf 的一次性压测，两种口径才会明显不同。**SGLang 还有一个 stream_metrics 口径，取最后一条请求出首 token 到第一条请求完成之间的窗口，同时检查 finish_reason 里有没有 "NaN happened" 这类异常。
+模拟器里不设并发闸门时，全程输出吞吐 2,859 tok/s，稳态窗口 [0, 17.7] 秒内只有 2,390 tok/s，窗口里完整跑完的请求只有 104 条。差异的方向可能和直觉相反：这个窗口正好是 1000 条请求同时在 prefill、KV 被挤满的阶段。c=64 和 c=256 的闭环里，两种口径只差 2% 左右（2,447 对 2,406，3,141 对 3,084）。结论是：**闭环压测的全程吞吐已经足够稳定；只有 rate=inf 的一次性压测，两种口径才会明显不同**。SGLang 还有一个 stream_metrics 口径，取最后一条请求出首 token 到第一条请求完成之间的窗口，同时检查 finish_reason 里有没有 "NaN happened" 这类异常。
 
 ## 5.3 对齐两边的命令
 
@@ -258,7 +258,7 @@ python -m sglang.benchmark.serving --backend sglang --model "$MODEL" \
 
 即使对齐了这些参数，random 数据集的 prompt 生成逻辑在两边也不相同（token 采样方式、是否加前缀）。最稳妥的做法是用同一个 ShareGPT 文件，或者用 vLLM 生成的 prompt 存成 JSONL，两边都用 custom 数据集读入。然后用 sim_goodput.py --from-json 在 vLLM 的口径下重算 SGLang 的逐请求结果。
 
-# 第 6 章 · 压测里的十个坑
+# 第 6 章：压测里的十个坑
 
 下面这些问题都会让数字看起来合理但实际是错的。每一条都给出现象和处理办法。
 
@@ -292,7 +292,7 @@ serve_params.json 和 bench_params.json 都是 JSON 列表，每一项可以带 
 
 `vllm bench sweep serve_workload` 会自动找负载点：先串行跑一次，再一次性发出全部请求，用 并发 ≈ 吞吐 × 平均 E2EL 估出饱和点，然后在中间均匀插值，总共跑 `--workload-iters`（默认 10）个点。`--workload-var` 可选 request_rate（默认，和 GuideLLM 保持一致）或 max_concurrency；文档的说法是 max_concurrency 的结果更稳定。只测一个配置时，sweeps 文档推荐直接用 GuideLLM[[14]](https://github.com/vllm-project/guidellm)。
 
-# 第 7 章 · 动手：脚本与输出
+# 第 7 章 动手：脚本与输出
 
 ## 7.1 不用 GPU：sim_goodput.py
 

@@ -8,7 +8,7 @@
 >
 > **代码**：配套代码集中在 [zero-to-vllm](../README.md)，每章一个目录。CPU 上能跑的模拟器和需要 GPU 的脚本分开存放，没有 GPU 也能做完 L2 的大部分练习。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 通用案例的双模型基线
 
@@ -23,16 +23,16 @@ MODEL_PROFILE=dense bash 01-first-server/serve.sh
 MODEL_PROFILE=moe TP=2 bash 01-first-server/serve.sh
 ```
 
-1. **vLLM 是从显存管理起家的。**PagedAttention 把 KV 切成固定大小的块，用块表做间接寻址，论文统计的既有系统有 60% 到 80% 的 KV 显存浪费在碎片和过量预留上，换成分块后浪费压到 4% 以下，同等延迟下吞吐提升 2 到 4 倍[[1]](https://arxiv.org/abs/2309.06180)[[2]](https://vllm.ai/blog/2023-06-20-vllm)。前缀缓存、KV 卸载、PD 分离传 KV，全部建立在“块”这个单位上，读懂块就读懂了半个 vLLM。
-2. **第二个战场是 CPU 开销。**v0.6.0 时官方 profile 过 Llama 3 8B 单卡 H100：HTTP 服务占 33% 的时间，花在 GPU 上的只有 38%[[3]](https://vllm.ai/blog/2024-09-05-perf-update)。V1 重写把 API server、EngineCore、GPU worker 拆成独立进程，整体比 V0 吞吐高 1.7 倍[[4]](https://vllm.ai/blog/2025-01-27-v1-alpha-release)；之后又默认打开异步调度，并把 model runner 重写成 MRV2，在 GB200 上跑 Qwen3-0.6B 这种 CPU 开销占比很高的场景，输出吞吐从 16K tok/s 提到 25K tok/s[[5]](https://vllm.ai/blog/2026-03-24-mrv2)。
-3. **先算账，后读源码。**算不出一张卡能放多少 token 的 KV、decode 为什么受显存带宽限制，读调度器时只能看到一堆 if。启动日志里的 `GPU KV cache size: N tokens` 是全系列第一个对账点，Roofline 是公共语言[[6]](https://arxiv.org/abs/2402.16363)。
-4. **读源码从 nano-vllm 起步，再切到主干。**主干 vllm/ 目录约 119 万行 Python，其中 V1 引擎约 19.5 万行，scheduler.py 3781 行，MRV1 的 gpu_model_runner.py 7192 行。nano-vllm 全部约 1400 行（README 口径约 1200 行），保留了块管理、调度、前缀缓存、TP 和 CUDA Graph 的骨架[[7]](https://github.com/GeeeekExplorer/nano-vllm)。主干调度器的核心思想只有一句：没有 prefill 阶段和 decode 阶段，每个请求只有 num_computed_tokens 去追 num_tokens_with_spec，先在 nano 版上看清，再去主干找同名逻辑。
-5. **规模化的问题都可以归结为资源拆分和 KV 搬运。**TP、DP、EP 拆的是算力和显存，PD 分离拆的是两种负载，KV connector 和卸载拆的是 KV 的存放位置。社区在 H200 集群上用 Wide-EP 跑 DeepSeek 做到每卡 2.2k tok/s[[8]](https://vllm.ai/blog/2025-12-17-large-scale-serving)，在 GB300 NVL72 上用 PD 分离加 Wide-EP 跑 DeepSeek-V4.1-Flash[[9]](https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep)。判断标准是同一个：拆完以后瓶颈移到了哪里[[10]](https://arxiv.org/abs/2401.09670)。
-6. **生产能力靠指标和压测说话，出口是一个合格的 PR。**每一次调参都要在 TTFT、TPOT、吞吐和 KV 使用率上看到可复现的变化[[11]](https://docs.vllm.ai/en/latest/configuration/optimization/)[[12]](https://docs.vllm.ai/en/latest/benchmarking/cli/)；一份可复现的 benchmark、一段 profile 证据、一个最小改动，是这套手册对“学会”的定义[[13]](https://docs.vllm.ai/en/latest/contributing/)[[14]](https://vllm.ai/blog/2026-07-16-keeping-vllm-production-quality)。
+1. **vLLM 是从显存管理起家的**。PagedAttention 把 KV 切成固定大小的块，用块表做间接寻址，论文统计的既有系统有 60% 到 80% 的 KV 显存浪费在碎片和过量预留上，换成分块后浪费压到 4% 以下，同等延迟下吞吐提升 2 到 4 倍[[1]](https://arxiv.org/abs/2309.06180)[[2]](https://vllm.ai/blog/2023-06-20-vllm)。前缀缓存、KV 卸载、PD 分离传 KV，全部建立在“块”这个单位上，读懂块就读懂了半个 vLLM。
+2. **第二个战场是 CPU 开销**。v0.6.0 时官方 profile 过 Llama 3 8B 单卡 H100：HTTP 服务占 33% 的时间，花在 GPU 上的只有 38%[[3]](https://vllm.ai/blog/2024-09-05-perf-update)。V1 重写把 API server、EngineCore、GPU worker 拆成独立进程，整体比 V0 吞吐高 1.7 倍[[4]](https://vllm.ai/blog/2025-01-27-v1-alpha-release)；之后又默认打开异步调度，并把 model runner 重写成 MRV2，在 GB200 上跑 Qwen3-0.6B 这种 CPU 开销占比很高的场景，输出吞吐从 16K tok/s 提到 25K tok/s[[5]](https://vllm.ai/blog/2026-03-24-mrv2)。
+3. **先算账，后读源码**。算不出一张卡能放多少 token 的 KV、decode 为什么受显存带宽限制，读调度器时只能看到一堆 if。启动日志里的 `GPU KV cache size: N tokens` 是全系列第一个对账点，Roofline 是公共语言[[6]](https://arxiv.org/abs/2402.16363)。
+4. **读源码从 nano-vllm 起步，再切到主干**。主干 vllm/ 目录约 119 万行 Python，其中 V1 引擎约 19.5 万行，scheduler.py 3781 行，MRV1 的 gpu_model_runner.py 7192 行。nano-vllm 全部约 1400 行（README 口径约 1200 行），保留了块管理、调度、前缀缓存、TP 和 CUDA Graph 的骨架[[7]](https://github.com/GeeeekExplorer/nano-vllm)。主干调度器的核心思想只有一句：没有 prefill 阶段和 decode 阶段，每个请求只有 num_computed_tokens 去追 num_tokens_with_spec，先在 nano 版上看清，再去主干找同名逻辑。
+5. **规模化的问题都可以归结为资源拆分和 KV 搬运**。TP、DP、EP 拆的是算力和显存，PD 分离拆的是两种负载，KV connector 和卸载拆的是 KV 的存放位置。社区在 H200 集群上用 Wide-EP 跑 DeepSeek 做到每卡 2.2k tok/s[[8]](https://vllm.ai/blog/2025-12-17-large-scale-serving)，在 GB300 NVL72 上用 PD 分离加 Wide-EP 跑 DeepSeek-V4.1-Flash[[9]](https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep)。判断标准是同一个：拆完以后瓶颈移到了哪里[[10]](https://arxiv.org/abs/2401.09670)。
+6. **生产能力靠指标和压测说话，出口是一个合格的 PR**。每一次调参都要在 TTFT、TPOT、吞吐和 KV 使用率上看到可复现的变化[[11]](https://docs.vllm.ai/en/latest/configuration/optimization/)[[12]](https://docs.vllm.ai/en/latest/benchmarking/cli/)；一份可复现的 benchmark、一段 profile 证据、一个最小改动，是这套手册对“学会”的定义[[13]](https://docs.vllm.ai/en/latest/contributing/)[[14]](https://vllm.ai/blog/2026-07-16-keeping-vllm-production-quality)。
 
 ![先跑通再读内核：四层路线，每层交一个能核对的产物](assets/00-index/fig-01.svg)
 
-# 第 1 章 · 这套系列怎么组织
+# 第 1 章：这套系列怎么组织
 
 ## 1.1 四级路线
 
@@ -91,11 +91,11 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 - PyPI wheel 和默认镜像都基于 CUDA 13.0，CUDA 12.9 用带 `-cu129` 后缀的镜像。装完要跑一次 `vllm download-kernels` 预装 FlashInfer kernel，否则 Hopper 和 Blackwell 上首次启动会现场编译，多花几分钟[[21]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)。
 - 压测用 `vllm bench serve`。仓库里的 `benchmarks/benchmark_serving.py` 现在只打印迁移提示然后退出[[12]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。
 - KV 缓存改为可扩展式（2026 年 11 月 2 日合入 [#56492](https://github.com/vllm-project/vllm/pull/56492)）：CUDA、ROCm 上默认开启，先预留地址区间，CUDA Graph 捕获和 warmup 跑完、知道真实空闲显存后才映射物理内存并确定块数，不再靠捕获前的 profiling 估算；`gpu_memory_utilization` 缺省值随之变为 1.0，手动压低会从可扩展池扣内存并告警。
-- **2026 年 12 月基线变更说明**：仓库版本基线已升至 vLLM 发行版 `v0.35.0`（2026-12-08）与主干提交 [`6f7845a`](https://github.com/vllm-project/vllm/tree/6f7845a963)（2026-12-11），新增的 VLLM-27（Qwen4-35B-A3B）按 `6f7845a` 与 `0.36.0` nightly / `vllm/vllm-openai:qwen4` 核对；旧章节（VLLM-01 至 VLLM-26）正文里钉在 `0d6f92a` 的源码行号不重钉，按类名与函数名在主干 grep 即可。
+- **2026 年 12 月基线变更说明**：仓库版本基线已升至 vLLM 发行版 `v0.35.0`（2026-12-08）与主干提交 [`6f7845a`](https://github.com/vllm-project/vllm/tree/6f7845a963)（2026-12-11），新增的 VLLM-27（Qwen4-35B-A3B）按 `6f7845a` 与 0.36.0 nightly / `vllm/vllm-openai:qwen4` 核对；旧章节（VLLM-01 至 VLLM-26）正文里钉在 `0d6f92a` 的源码行号不重钉，按类名与函数名在主干 grep 即可。
 
 > 💡 **常见误区**：拿 2024 年的 vLLM 源码解析对照主干读。V1 重写后目录、类名几乎全换，调度器也不再分 prefill 和 decode 两个阶段，旧文章里的流程图大多已经不成立。读源码以类名和函数名为锚点，用 grep 定位，不按旧文章里的行号找。
 
-# 第 2 章 · 二十七章清单
+# 第 2 章：二十七章清单
 
 下面四张表是系列的完整目录。源码列只写文件名，链接固定到提交 0d6f92a 的完整路径；练习列是配套仓库里的目录名。第一列的章节名直接链到对应文档。
 
@@ -148,7 +148,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 
 > 🔑 **本章要点**：四级共二十七章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 EngineCore 与 worker”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 十一章交付“能对线上问题做根因并向上游提 PR”。
 
-# 第 3 章 · 三条读法
+# 第 3 章：三条读法
 
 同一套章节，不同岗位关心的深度不同。下图给出三条主线，主线以外的章节按需查阅。
 
@@ -168,7 +168,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 
 > 💡 **常见误区**：研究岗跳过 L1 直接读 PD 分离和 Wide-EP。没有亲手压测过单机，就判断不了博客里的数字在自己的负载下能不能复现。Wide-EP 博客的每卡 2.2k tok/s 是在 CoreWeave 的 H200 集群、InfiniBand 加 ConnectX-7 网卡、多节点类生产负载下测得的[[8]](https://vllm.ai/blog/2025-12-17-large-scale-serving)，换网络、换输入输出长度就要重测。
 
-# 第 4 章 · 起步前的准备
+# 第 4 章：起步前的准备
 
 ## 4.1 前置知识
 
@@ -227,7 +227,7 @@ zero-to-vllm/
 
 约定：文件名以 sim\_ 开头的是 CPU 模拟器，以 gpu\_ 开头的需要 GPU，以 .sh 结尾的是启动或压测脚本，test\_ 开头的是 pytest 用例。源码对照的提交和发行版写在仓库 README 的版本基线里。
 
-# 第 5 章 · 学习节奏、验收与下一步
+# 第 5 章：学习节奏、验收与下一步
 
 ## 5.1 节奏
 

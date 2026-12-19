@@ -6,7 +6,7 @@
 >
 > **代码**：[25-qwen38-27b-deploy](../25-qwen38-27b-deploy)。deploy_planner.py 有九个场景：ckpt 算六种 checkpoint 的字节并和 recipe 声明的 vram_minimum_gb 对账，state 算每条序列的 GDN 状态，block 算混合层块大小，kv 算全注意力层每 token 字节，mem 算每卡显存账，fit 列上游 recipe 记录，rank 把十六种配置排在一起，mtp 算草稿头开销和接受率口径，decode 做带宽估算。serve.sh 是九个真机档位的启动命令，bench.sh 是冒烟、recipe 口径、decode 并发扫描、长上下文和 MTP 接受率。46 个单测把常量钉在 config.json、六家 HF 仓库的 safetensors 合计和源码默认值上，`--scenario all` 的输出和 results/sim.txt 一致。规划器只用 Python 标准库，不需要 GPU，也不联网。原有真机数字注明来自上游 recipe；第 12.4 至 12.10 节另收用户提供的实测记录。编辑过程中未启动 GPU 服务或复测，新增命令仅作文本整理与静态检查，实测数字不代表编辑方独立复现。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 加入 MoE 的同口径对照
 
@@ -22,17 +22,17 @@ python3 ../02-ledger/sim_ledger.py --model qwen3.5-35b-a3b --tp 2
 MODEL_PROFILE=moe TP=2 bash ../01-first-server/serve.sh
 ```
 
-1. **账和 Qwen3-32B 完全不同。**64 层里只有 16 层全注意力，4 个 KV 头、头维 256，bf16 每 token 64 KiB，是 Qwen3-32B 的四分之一；但 48 层 GDN 每条序列要存一份固定状态，TP1 是 147 MiB，开 prefix caching 翻倍到 294 MiB，和上下文长度无关。262K 长上下文省下来的显存，是拿这份固定状态和被撑大的块大小换来的。
-2. **消费级单卡只有一条上游验证过的路：1×5090 + Inferact NVFP4 + eager + 32K。**FP8 权重 28.7 GiB，gmu 0.90 下 5090 可用只有 28.3 GiB，权重加其他已经顶满，KV 池为 −1.3 GiB（估算）；不开 `--enforce-eager`，CUDA graph 捕获时在 gmu 预算之外额外申请 784 MiB，调 gmu 没有用，0.80 和 0.93 都只差 47 MiB。4090 / L40S 是 sm89，字节预算放得下 INT4，但真 W4A4 kernel 不在 recipe 验证名单里。
-3. **要 262K 上下文，2×5090 TP2 有上游记录，数据中心直接上 H100 FP8。**2×5090 TP2 三种 checkpoint 都是 recipe 记录：FP8 377,456 token、接受率 0.771，Inferact NVFP4 445,875 token、0.897，unsloth 混合精度 920,517 token、0.788[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)。估算口径（gmu 0.90、fp8 KV、max-num-seqs 8）下 H100 FP8 的 262K 原始字节预算是 4 条，H200 BF16 是 8 条，B200 MXFP4 是 17 条；1M YaRN 只有 B200 / GB300 这一档余量充足。
-4. **MTP 草稿头 opt-in：不配 num_speculative_tokens 就是不开。**模型把 `mtp_num_hidden_layers: 1` 放在 text_config 下面，顶层 config 没有这个字段；只有 2×5090 两档命令默认给 k=3，PRO 6000 / DGX Spark 的 recipe 示例用 k=5[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)。草稿有没有生效吞吐看不出来，只能从 /metrics 的 accepted / draft 两个计数器做前后快照差算接受率。短 prompt 接受率 BF16 92.2%、FP8 84.8%、NVFP4 81.5–84.8%。
-5. **估算归估算，上游记录归上游记录。**这一篇的显存数字分三类看：规划器给的是原始字节账，统一标「估算」，没有复刻混合 KV 页池的 padding、分组和共享块分配；2×5090 和单卡 5090 的 KV token、接受率是上游 recipe 的真机记录，标「recipe 记录」；第 12.4 至 12.10 节是用户提供的双 4090 实测，标「用户提供实测」，编辑方没有独立复现。三类数据不混着读，也不用反推折减系数把估算凑向实测。上线容量以你自己启动日志里的 Available KV cache memory 为准。
+1. **账和 Qwen3-32B 完全不同**。64 层里只有 16 层全注意力，4 个 KV 头、头维 256，bf16 每 token 64 KiB，是 Qwen3-32B 的四分之一；但 48 层 GDN 每条序列要存一份固定状态，TP1 是 147 MiB，开 prefix caching 翻倍到 294 MiB，和上下文长度无关。262K 长上下文省下来的显存，是拿这份固定状态和被撑大的块大小换来的。
+2. **消费级单卡只有一条上游验证过的路：1×5090 + Inferact NVFP4 + eager + 32K**。FP8 权重 28.7 GiB，gmu 0.90 下 5090 可用只有 28.3 GiB，权重加其他已经顶满，KV 池为 −1.3 GiB（估算）；不开 `--enforce-eager`，CUDA graph 捕获时在 gmu 预算之外额外申请 784 MiB，调 gmu 没有用，0.80 和 0.93 都只差 47 MiB。4090 / L40S 是 sm89，字节预算放得下 INT4，但真 W4A4 kernel 不在 recipe 验证名单里。
+3. **要 262K 上下文，2×5090 TP2 有上游记录，数据中心直接上 H100 FP8**。2×5090 TP2 三种 checkpoint 都是 recipe 记录：FP8 377,456 token、接受率 0.771，Inferact NVFP4 445,875 token、0.897，unsloth 混合精度 920,517 token、0.788[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)。估算口径（gmu 0.90、fp8 KV、max-num-seqs 8）下 H100 FP8 的 262K 原始字节预算是 4 条，H200 BF16 是 8 条，B200 MXFP4 是 17 条；1M YaRN 只有 B200 / GB300 这一档余量充足。
+4. **MTP 草稿头 opt-in：不配 num_speculative_tokens 就是不开**。模型把 `mtp_num_hidden_layers: 1` 放在 text_config 下面，顶层 config 没有这个字段；只有 2×5090 两档命令默认给 k=3，PRO 6000 / DGX Spark 的 recipe 示例用 k=5[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)。草稿有没有生效吞吐看不出来，只能从 /metrics 的 accepted / draft 两个计数器做前后快照差算接受率。短 prompt 接受率 BF16 92.2%、FP8 84.8%、NVFP4 81.5–84.8%。
+5. **估算归估算，上游记录归上游记录**。这一篇的显存数字分三类看：规划器给的是原始字节账，统一标「估算」，没有复刻混合 KV 页池的 padding、分组和共享块分配；2×5090 和单卡 5090 的 KV token、接受率是上游 recipe 的真机记录，标「recipe 记录」；第 12.4 至 12.10 节是用户提供的双 4090 实测，标「用户提供实测」，编辑方没有独立复现。三类数据不混着读，也不用反推折减系数把估算凑向实测。上线容量以你自己启动日志里的 Available KV cache memory 为准。
 
 ![Qwen3.8-27B：64 层里只有 16 层全注意力，账和 Qwen3-32B 完全不同](assets/25-qwen38-27b-deploy/fig-01.svg)
 
 和前面各章的关系：VLLM-24 是同一套算账方法用在全注意力稠密模型 Qwen3-32B 上，这一篇是同一套方法用在混合注意力模型上，两篇的瓶颈位置正好相反，可以对照着读。VLLM-02 讲 gpu_memory_utilization 和 KV 容量，第 6 章还是这本账。VLLM-08 讲混合 KV 管理，第 4 章的块大小就是从 GDN 状态页来的。VLLM-11 讲 TP，第 8、9 章回答两张 5090 为什么要切 TP2。VLLM-12 讲 FP8、NVFP4 和 KV 量化，第 2 章看六种 checkpoint 在不同架构上各走哪个 kernel。VLLM-13 讲投机解码，第 10 章给自带 MTP 定草稿数、讲外挂 DFlash2 的门槛。VLLM-17 讲默认参数和负载画像，第 7 章是默认值在小卡上的后果。VLLM-23 是 MoE 的部署，这一篇回到稠密模型，但多了固定状态这一项。
 
-# 第 1 章 · 先认识模型：48 层线性注意力加 16 层全注意力
+# 第 1 章 先认识模型：48 层线性注意力加 16 层全注意力
 
 Qwen3.8-27B 是 27B 参数的稠密混合注意力模型，多模态。64 层里每 4 层有 1 层全注意力（`full_attention_interval=4`），一共 16 层；其余 48 层是 Gated DeltaNet。全注意力部分是 24 个 Q 头、4 个 KV 头、头维 256；GDN 部分是 16 个 key 头、48 个 value 头、头维 128，卷积核宽度 4，时间状态用 fp32。hidden 5120，FFN 中间维 17408，词表 248320，原生窗口 262144[[2]](https://huggingface.co/Qwen/Qwen3.8-27B)。实现层仍复用上一代的类型名：vLLM 里多模态模型走 `Qwen3_5ForConditionalGeneration`（[registry.py 616](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/models/registry.py#L616)），文本子模型的 model_type 是 `qwen3_5_text`（[qwen3_5.py 170–184](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/models/qwen3_5.py#L170)），并不是新注册了一套类型。
 
@@ -55,7 +55,7 @@ Qwen3.8-27B 是 27B 参数的稠密混合注意力模型，多模态。64 层里
 
 这张表是后面所有章节的提纲：全注意力层的每 token KV 缩到约四分之一，长上下文的 KV 仍随长度线性增长，只是单 token 成本更低；代价是多一份每条序列固定的 GDN 状态、一个被撑大的混合层块，还有一个必须显式打开的草稿头。
 
-# 第 2 章 · 六种 checkpoint：没有均匀的 4 bit
+# 第 2 章 六种 checkpoint：没有均匀的 4 bit
 
 官方和社区一共出了六种 NVIDIA / 通用 GPU 用的 checkpoint，外加一种昇腾专用的 w8a8。我们把 HF 树上每家仓库的全部 safetensors 加起来（2026-11-03 核对），和 recipe variants 段声明的 vram_minimum_gb 对一遍[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)[[2]](https://huggingface.co/Qwen/Qwen3.8-27B)[[4]](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)[[5]](https://huggingface.co/Inferact/Qwen3.8-27B-NVFP4)[[6]](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4)[[7]](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4)[[8]](https://huggingface.co/RedHatAI/Qwen3.8-27B-MXFP4)：
 
@@ -93,7 +93,7 @@ Qwen3.8-27B 是 27B 参数的稠密混合注意力模型，多模态。64 层里
 
 在没有 FP4 指令的卡上加载 NVFP4，[nvfp4/marlin.py 35](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/kernels/linear/nvfp4/marlin.py#L35) 会打「Your GPU does not have native support for FP4 computation」的警告，退到 weight-only 的 Marlin，算力密集的负载会明显变慢。这就是 4090 不能按「24.6 GiB 放得进 24 GB」推理的原因——先不管显存，kernel 就不在名单里。昇腾是另一条路：Eco-Tech 的 ModelSlim w8a8 走 `--quantization ascend`，vllm-ascend #14852 在加载时把 block 缩放的 tile 重量化成 MXFP8[[9]](https://github.com/vllm-project/vllm-ascend/pull/14852)[[10]](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)[[11]](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)。
 
-# 第 3 章 · GDN 固定状态：每条序列 147 MiB，和长度无关
+# 第 3 章 GDN 固定状态：每条序列 147 MiB，和长度无关
 
 GDN 是线性注意力，第 t 个 token 不和前面所有 token 算注意力，而是把历史压进一个固定大小的状态矩阵。48 层 GDN，每层每条序列存两样东西：conv 历史（10240 个通道、卷积核宽度 4 留 3 个历史位、bf16）和一个 fp32 的时间状态矩阵（48 个 value 头，每个 128×128）。通道数 10240 = 128·16·2 + 128·48，公式在 [mamba_utils.py 282](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/mamba/mamba_utils.py#L282) 的 gated_delta_net_state_shape。规划器按源码口径算：
 
@@ -118,7 +118,7 @@ GDN 是线性注意力，第 t 个 token 不和前面所有 token 算注意力�
 
 还有一层容易漏：GDN 的时间状态强制 fp32（mamba_ssm_dtype），KV 量化到 fp8 不影响这 3 MiB/层。第 6 章算 KV 池时，GDN 状态要单独加，不能按 token 摊。
 
-# 第 4 章 · 混合层块大小：一块注意力 KV 要装下一整页 GDN 状态
+# 第 4 章 混合层块大小：一块注意力 KV 要装下一整页 GDN 状态
 
 VLLM-08 讲过 PagedAttention 的块通常是 16 token。混合模型不能随便取 16：vLLM 的混合 KV 管理器让注意力块和 mamba（GDN）状态页共用块表，一块注意力 KV 的字节数必须不小于一整页 GDN 状态，[platforms/interface.py 1050–1125](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/platforms/interface.py#L1050) 的对齐逻辑负责把块向上抬、再按对齐粒度取整，日志打 [interface.py 1114](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/platforms/interface.py#L1114) 的「Setting attention block size to N tokens to ensure that attention page size is >= mamba page size」。规划器复算的结果：
 
@@ -139,7 +139,7 @@ VLLM-08 讲过 PagedAttention 的块通常是 16 token。混合模型不能随�
 
 这个块大小有两个部署后果。一是 KV 池的内部碎片变大：池按整块分配，最后一块平均浪费半页，bf16 下 800 token 的半页约 800×64 B ≈ 50 KiB，fp8 下一块 1600 token × 32 B 也是 50 KiB 量级，单看不大，但估算器按净字节给的并发数要扣这个余量，真机以启动日志为准。二是 CUDA graph 的捕获尺寸要覆盖这么大的块，小卡上 graph 捕获的临时申请就是第 7 章那个 784 MiB OOM 的直接来源，混合模型为此专门有 PR #34571 给 FULL decode 的 graph 尺寸封顶[[12]](https://github.com/vllm-project/vllm/pull/34571)。
 
-# 第 5 章 · 全注意力 KV：64 KiB/token 与 1M YaRN
+# 第 5 章 全注意力 KV：64 KiB/token 与 1M YaRN
 
 会随上下文增长的只有那 16 层全注意力。每层 4 个 KV 头、头维 256，K 和 V 各一份：
 
@@ -162,7 +162,7 @@ bf16 每 token 64 KiB，fp8 32 KiB。262144 上下文一条序列 16 GiB（bf16�
 
 另外注意 5090 guide 里有一条反直觉的记录：bf16 KV 时 KV 池 76,458 token，fp8 KV 是 91,022，差距没有一倍。fp8 KV 在这一档是选项不是必需——能不能开、开了值不值，都按自己的池子和精度评测定，别把它当必选开关。
 
-# 第 6 章 · 一张卡的分账
+# 第 6 章：一张卡的分账
 
 分账顺序和 VLLM-24 一样：可用显存 = gmu × 整卡显存（本章统一 gmu 0.90，和 serve.sh 同口径；5090 对应可用 28.3 GiB，recipe 描述 31.4 GiB 可用时的 OOM 余量是它自己排查时的口径），先放常驻权重，再扣非 torch 内存、激活峰值、采样器预热和 CUDA graph，剩下全部给 KV 池；每条序列再单独占一份 GDN 固定状态。日志的三个锚点也一样：[gpu_worker.py 776](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py#L776) 打 Available KV cache memory，[kv_cache_utils.py 1147–1149](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py#L1147) 打 GPU KV cache size 和 Maximum concurrency，[gpu_model_runner.py 5089](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_model_runner.py#L5089) 打 Model loading took。先看主力档 H100 FP8（32K 启动档，fp8 KV）：
 
@@ -236,7 +236,7 @@ bf16 每 token 64 KiB，fp8 32 KiB。262144 上下文一条序列 16 GiB（bf16�
 
 「其他」一栏沿用 VLLM-24 的估算系数（非 torch 0.4 GiB、TP>1 加 NCCL 0.3、激活按 batched token、采样器预热按 seqs、graph 按捕获尺寸数缩放、eager 时 graph 为 0），是原始字节账；混合 KV 页池的 padding、GDN 分组与共享块分配没有复刻，运行态差额以启动日志校正。
 
-# 第 7 章 · 消费卡：哪档起不来，哪档勉强能用
+# 第 7 章 消费卡：哪档起不来，哪档勉强能用
 
 ```text
 -- RTX 4090 24G ×1 TP1，nvfp4 权重，KV fp8，gmu 0.90（估算）
@@ -267,7 +267,7 @@ bash serve.sh text-only     # 同上加 --language-model-only，视觉塔的 0.8
 
 L40S 48 GB 处在中间：INT4 字节预算 262K 一条（rank 估算 1.30），但 sm89 的 kernel 同样未验证；L40S 是 Ada（sm89），A100 是 Ampere（sm80），两者架构不同，A100 上 FP8 比 BF16 慢的公开基准不能直接套到 L40S。Ada 的 FP8 W8A8 走哪条反量化 kernel、实际加速多少，本篇没有对应真机数据，不建议在未验证前把它当成可依赖的 W8A8 路径。
 
-# 第 8 章 · recipe verified 的档位：估算旁边放真机记录
+# 第 8 章 recipe verified 的档位：估算旁边放真机记录
 
 这一章不做估算，只搬运上游 recipe 的真机记录。明确口径：recipe 在独立仓库 vllm-project/recipes（commit 0511d96），不在 vllm 主干；以下数字对应验证镜像 0.26.1rc1.dev608+g99a10304d，**不是本次 GPU 实测**；我们没有完整环境日志，不用这些数字反推折减系数去校准估算器[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)。
 
@@ -297,7 +297,7 @@ L40S 48 GB 处在中间：INT4 字节预算 262K 一条（rank 估算 1.30），
 
 verified 名单还有几个边界要记住：B200 的 RedHatAI MXFP4（真 W4A4、TP1）2026-09-20 验过，GB300 是 BF16/FP8 TP4、1M 上下文也验过，PRO 6000 96G 单卡 BF16、DGX Spark、Intel Arc Pro B60/B70 都在名单；昇腾 950PR 用 vllm-ascend 0.23.0 的 qwen3.8-a5 镜像验过单卡 w8a8。另外，24 个注意力头不能被 TP16 整除，2 机 ×8 卡的 TP16 加载前就报错——但估算器只覆盖 TP1/2/4，这条不能推广成「所有多机 TP 都不可用」。
 
-# 第 9 章 · 十六种配置排在一起
+# 第 9 章：十六种配置排在一起
 
 rank 场景把从 4090 到 B200 的配置排在一起（上下文按档标注，5090 单卡是 32K，其余按 262K；并发 < 1 表示一条都装不下；除标注外都是原始字节估算，verified 字样来自 recipe）：
 
@@ -339,7 +339,7 @@ rank 场景把从 4090 到 B200 的配置排在一起（上下文按档标注，
 
 TP 切分还要过 head 数约束：24 个 Q 头、4 个 KV 头、48 个 GDN v 头都要能被 TP 整除，规划器只对 TP1/2/4 给数；NVLink 对 TP2 不是必需（5090 是 PCIe5），但每步 64 层、每层两次小消息（一次 reduce、一次 post-weight update）的 all-reduce 延迟要算进 decode，第 11 章会看到 2×5090 的估算反而略低于单卡 H100。
 
-# 第 10 章 · 自带 MTP：opt-in，接受率去哪看
+# 第 10 章 自带 MTP：opt-in，接受率去哪看
 
 checkpoint 里带着一个 MTP 草稿头（权重索引里有 `mtp.*` 张量，和主干共享 embed），但它不是默认开的：只有 2×5090 两档 recipe 示例显式给 k=3，PRO 6000 和 DGX Spark 的覆盖用 k=5，其余档位不配就是普通解码；昇腾后端拼写成 qwen3_5_mtp（mtp 的别名，带弃用警告）。规划器算各 k 值的 GDN 状态增量：
 
@@ -377,7 +377,7 @@ checkpoint 里带着一个 MTP 草稿头（权重索引里有 `mtp.*` 张量，�
 
 外挂草稿更长也更挑版本，DFlash2 还有本地 conv 状态和候选选择器的新机制（Inco 的博客有结构图）{R('dflashblog')}，生产上建议先把自带 MTP 的接受率测扎实，再评估外挂的收益。
 
-# 第 11 章 · decode 带宽估算：固定状态是零头
+# 第 11 章 decode 带宽估算：固定状态是零头
 
 单流 decode 每一步要把权重、当前全注意力 KV 和 GDN 状态从显存读一遍，速度近似等于有效带宽除以每步字节数。规划器按 η=0.75、32K 上下文、无投机基线估算（开 MTP 后一步出多个 token，端到端速度由接受长度决定，不能直接拿下面的数乘，这里只排硬件顺序）：
 
@@ -399,7 +399,7 @@ checkpoint 里带着一个 MTP 草稿头（权重索引里有 `mtp.*` 张量，�
 
 本节对比口径里，唯一一条 recipe 真机记录来自昇腾：单卡 950PR、w8a8、MTP 开、2048 token 输出、单请求，64 tok/s[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)[[10]](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html)。无投机估算给的是量级，不能拿 64 直接去除任何一行 NVIDIA 的数字——那一行 MTP 是开的，一步出多个 token。要在自己的卡上得到可比数，bench.sh decode 跑 c1 的 Mean TPOT，1000/TPOT 就是单流 tok/s。
 
-# 第 12 章 · 实验：先算账，再起服务，再压测
+# 第 12 章 实验：先算账，再起服务，再压测
 
 ## 12.1 不需要 GPU 的部分
 
@@ -743,23 +743,23 @@ vllm bench serve "${common[@]}" \
 
 本节命令经过文本整理与静态检查，未在本次编辑环境中安装推理栈、运行服务或执行 GPU 压测。所列实测数据的归属保持为用户提供。
 
-# 第 13 章 · 坑与看法
+# 第 13 章：坑与看法
 
 ## 13.1 踩过的坑
 
-**在单卡 5090 上塞 FP8。**28.7 GiB 权重对 gmu 0.90 下 28.3 GiB 可用显存，调 gmu 救不了——这不是预留比例问题，是字节本身顶满。要用 5090 跑 262K，只有 TP2。
+**在单卡 5090 上塞 FP8**。28.7 GiB 权重对 gmu 0.90 下 28.3 GiB 可用显存，调 gmu 救不了——这不是预留比例问题，是字节本身顶满。要用 5090 跑 262K，只有 TP2。
 
-**5090 NVFP4 不开 eager。**graph 捕获在 gmu 预算外申请 784 MiB，0.80 和 0.93 都只差同样的 47 MiB。症状是启动死在 CUDA graph capture 的 OutOfMemory，修法只有 `--enforce-eager`；text-only 和 max-num-seqs 只是做大池子的杠杆，别拿它们当 OOM 的解药[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)。
+**5090 NVFP4 不开 eager**。graph 捕获在 gmu 预算外申请 784 MiB，0.80 和 0.93 都只差同样的 47 MiB。症状是启动死在 CUDA graph capture 的 OutOfMemory，修法只有 `--enforce-eager`；text-only 和 max-num-seqs 只是做大池子的杠杆，别拿它们当 OOM 的解药[[1]](https://github.com/vllm-project/recipes/blob/0511d96d97551a8b0db969b9b179e6f6d198071d/models/Qwen/Qwen3.8-27B.yaml)。
 
-**4090 / L40S 按字节数判断能用。**INT4 18.1 GiB 放得进 24 GB，但 sm89 不在 recipe 端到端验证名单，NVFP4 更是直接退 Marlin 模拟。「放得下」和「被验证过」是两回事。
+**4090 / L40S 按字节数判断能用**。INT4 18.1 GiB 放得进 24 GB，但 sm89 不在 recipe 端到端验证名单，NVFP4 更是直接退 Marlin 模拟。「放得下」和「被验证过」是两回事。
 
-**以为 MTP 默认开。**字段只在 text_config 下，顶层读不到；不配 num_speculative_tokens 草稿头就是不生效，吞吐上几乎看不出来。上线前一定从 /metrics 两个计数器的快照差确认接受率。
+**以为 MTP 默认开**。字段只在 text_config 下，顶层读不到；不配 num_speculative_tokens 草稿头就是不生效，吞吐上几乎看不出来。上线前一定从 /metrics 两个计数器的快照差确认接受率。
 
-**parser 沿用 Qwen3-32B 的 hermes。**这一代是 qwen3_coder，reasoning parser qwen3 也实际不能省——不加的话思考段落进 content，工具调用和输出长度都会错。
+**parser 沿用 Qwen3-32B 的 hermes**。这一代是 qwen3_coder，reasoning parser qwen3 也实际不能省——不加的话思考段落进 content，工具调用和输出长度都会错。
 
 **直接信混合模型的 KV 日志。**#40691 报告过 Qwen3.5 的 KV cache size 日志算错；#37121 的混合模型 KV 显存高估约 7 倍至今未关；#41619 在 WSL2 的 PRO 6000 上连 SGLang 一起 OOM[[17]](https://github.com/vllm-project/vllm/issues/40691)[[18]](https://github.com/vllm-project/vllm/issues/37121)[[19]](https://github.com/vllm-project/vllm/issues/41619)。容量以压测时的 kv_cache_usage_perc 和真机池子为准，估算只做购买和档位选择。
 
-**TP16 报错就说多机都不行。**24 个头除不尽 16 只是这一种切法，TP4 / TP8 受头数约束和拓扑影响，要单独验证。
+**TP16 报错就说多机都不行**。24 个头除不尽 16 只是这一种切法，TP4 / TP8 受头数约束和拓扑影响，要单独验证。
 
 ## 13.2 我们的看法
 
@@ -771,7 +771,7 @@ vllm bench serve "${common[@]}" \
 
 第四，自带 MTP 改变了投机解码的使用方式。VLLM-24 里 EAGLE3 是外挂、要下载、要决定 k 值；这里草稿头随权重一起发，但开不开、k 取几都要显式配置，接受率随精度和负载非单调变化（FP8 在 262K 配置下反而最低）。开不开、k 取几，都应该由 /metrics 的接受率和你的并发画像决定，而不是模型卡的短 prompt 数字。
 
-# 第 14 章 · 起服务前的核对清单
+# 第 14 章：起服务前的核对清单
 
 ![起服务前逐条核对：从 checkpoint、eager 到 /metrics](assets/25-qwen38-27b-deploy/fig-08.svg)
 

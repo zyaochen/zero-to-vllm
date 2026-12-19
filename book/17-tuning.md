@@ -6,7 +6,7 @@
 >
 > **代码**：[17-tuning](../17-tuning)。sim_tuning.py 有 8 个场景：defaults 逐行移植了 `get_batch_defaults`、后处理四步和 `_set_cudagraph_sizes`，并排放 SGLang `memory_hook` 的分档。mem 沿用 ch02 的显存账本。budget、seqs、queue 复用 06 章的步进模拟器。19 个单测钉住了各卡默认档位、A100 卡名判断、throughput 模式只翻倍未设的项、默认网格 51 个、Blackwell 上限 1024、SGLang H100 mem_fraction 0.830、ch02 的 24,957 块和 CPU 公式。sweep.sh 是真机实验，tuning_matrix.md 是源码行号表，tuning_log_template.md 是调参记录模板。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 调参按模型分开留档
 
@@ -17,17 +17,17 @@ sweep.sh 通过 MODEL_PROFILE 选择模型，服务端固定 revision，结果�
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
 1. **默认值按卡、按入口分档，A100 是特例。**`get_batch_defaults` 先看 torch 报告的显存，再看卡名和入口：H100 上 `LLM` 类拿 16384 / 1024，API server 拿 8192 / 1024；A100 80G 虽然显存够 70 GiB，卡名含 a100 就落到 2048 / 256，因为 PR #17885 实测大预算在 A100 上反而掉吞吐。SGLang 只按 nvidia-smi 显存分档，A100 与 H100 同档。
-2. **你传的数还会被改写。**后处理四步：throughput 模式只把没设的项翻倍，关掉 chunked prefill 时预算抬到 max_model_len，预算不超过 seqs × max_model_len，seqs 不超过预算。只设 `--max-num-seqs 64` 时预算仍是 8192，但图上限跟着缩到 128。
-3. **显存比例是最没油水的旋钮。**H100 + Qwen3-8B，util 每加 0.01 只多 0.79 GiB、约 5,760 个 KV token；从默认 0.92 拧到 0.97 只多 7%，却把留给 PyTorch 之外进程和碎片的余量从 6.3 GiB 压到 2.4 GiB。KV 不够时先考虑 FP8 KV、TP 或缩短 max_model_len。
-4. **max_num_seqs 1024 而图只捕获到 512。**非 Blackwell 卡的捕获上限是 min(2 × max_num_seqs, 512)，H100 默认 51 个尺寸，batch 超过 512 就走 eager。B200 上限 1024、83 个尺寸。SGLang H100 默认 decode 图只到 256。
-5. **预算是 ITL 和 TTFT 的跷跷板。**10 req/s、SLO 为 TTFT 2 s 且 TPOT 30 ms 时，预算从 8192 降到 512，ITL p99 从 265.8 ms 降到 26.3 ms，TTFT p50 从 119 ms 涨到 606 ms，goodput 从 8.31 升到 9.05 req/s。负载轻到 6 req/s 时，六档预算都接近 100% 达标，调预算没有意义。
-6. **并发上限最终是 KV。**2000 条请求同时到达，KV 只够装约 173 条；max_num_seqs 从 32 到 256，吞吐从 2,298 涨到 3,572 tok/s，再往上不涨。想压 decode batch 又不想缩小图，用 `max_num_active_seqs`。
+2. **你传的数还会被改写**。后处理四步：throughput 模式只把没设的项翻倍，关掉 chunked prefill 时预算抬到 max_model_len，预算不超过 seqs × max_model_len，seqs 不超过预算。只设 `--max-num-seqs 64` 时预算仍是 8192，但图上限跟着缩到 128。
+3. **显存比例是最没油水的旋钮**。H100 + Qwen3-8B，util 每加 0.01 只多 0.79 GiB、约 5,760 个 KV token；从默认 0.92 拧到 0.97 只多 7%，却把留给 PyTorch 之外进程和碎片的余量从 6.3 GiB 压到 2.4 GiB。KV 不够时先考虑 FP8 KV、TP 或缩短 max_model_len。
+4. **max_num_seqs 1024 而图只捕获到 512**。非 Blackwell 卡的捕获上限是 min(2 × max_num_seqs, 512)，H100 默认 51 个尺寸，batch 超过 512 就走 eager。B200 上限 1024、83 个尺寸。SGLang H100 默认 decode 图只到 256。
+5. **预算是 ITL 和 TTFT 的跷跷板**。10 req/s、SLO 为 TTFT 2 s 且 TPOT 30 ms 时，预算从 8192 降到 512，ITL p99 从 265.8 ms 降到 26.3 ms，TTFT p50 从 119 ms 涨到 606 ms，goodput 从 8.31 升到 9.05 req/s。负载轻到 6 req/s 时，六档预算都接近 100% 达标，调预算没有意义。
+6. **并发上限最终是 KV**。2000 条请求同时到达，KV 只够装约 173 条；max_num_seqs 从 32 到 256，吞吐从 2,298 涨到 3,572 tok/s，再往上不涨。想压 decode batch 又不想缩小图，用 `max_num_active_seqs`。
 7. **过载时快速失败比排队强。**`max_num_queued_tokens` 按“目标 TTFT × prefill 吞吐”设上限，超限返回 503。20 req/s 时拒掉约 10% 的请求，TTFT p99 从 27.2 s 降到 2.1 s。上限按 0.6 倍起步，因为排进来的请求还要和 decode 抢步。
-8. **-O 档位拿启动时间换稳态性能。**默认 O2 编译并捕获 FULL_AND_PIECEWISE 图，打开 allreduce_rms、rope_kvcache 等融合；O0 什么都不编译，启动最快。启动敏感的场景先把 `VLLM_CACHE_ROOT` 打进镜像，再考虑降档。
-9. **顺序是显存 → 预算 → 并发 → 网格 → 准入 → 启动。**前一步圈定后一步的范围。每次只改一个变量，或者用 `vllm bench sweep serve` 跑笛卡尔积；每条改动记录负载、指标和结论。
-10. **两家旋钮能对上，口径不同。**vLLM 的预算管整步 token（prefill + decode），SGLang 的 `chunked_prefill_size` 只管 prefill 段，decode 另跑一批；vLLM 的 util 是整卡比例，SGLang 的 `mem_fraction_static` 是权重 + KV 的静态比例。照抄数值会出错。
+8. **-O 档位拿启动时间换稳态性能**。默认 O2 编译并捕获 FULL_AND_PIECEWISE 图，打开 allreduce_rms、rope_kvcache 等融合；O0 什么都不编译，启动最快。启动敏感的场景先把 `VLLM_CACHE_ROOT` 打进镜像，再考虑降档。
+9. **顺序是显存 → 预算 → 并发 → 网格 → 准入 → 启动**。前一步圈定后一步的范围。每次只改一个变量，或者用 `vllm bench sweep serve` 跑笛卡尔积；每条改动记录负载、指标和结论。
+10. **两家旋钮能对上，口径不同**。vLLM 的预算管整步 token（prefill + decode），SGLang 的 `chunked_prefill_size` 只管 prefill 段，decode 另跑一批；vLLM 的 util 是整卡比例，SGLang 的 `mem_fraction_static` 是权重 + KV 的静态比例。照抄数值会出错。
 
-# 第 1 章 · 默认值：引擎替你选了什么
+# 第 1 章 默认值：引擎替你选了什么
 
 ![不传参数时 H100 拿到 8192 / 1024，同为 80G 的 A100 只拿到 2048 / 256](assets/17-tuning/fig-01.svg)
 
@@ -61,7 +61,7 @@ SGLang 在 `srt/arg_groups/memory_hook.py` 90–171 行按 nvidia-smi 报告的�
 | get_batch_defaults，80G 非 A100 | LLM 16384 / API 8192 | 1024 | ≥70 GiB 且卡名不含 a100、非 GB10 |
 | get_batch_defaults，其余 | LLM 8192 / API 2048 | 256 | A100、L40S、4090 等 |
 
-# 第 2 章 · 后处理：你传的数怎样被改写
+# 第 2 章 后处理：你传的数怎样被改写
 
 ![你传的那个数还会被四步后处理改写：翻倍、按上下文两头夹、seqs ≤ tokens](assets/17-tuning/fig-02.svg)
 
@@ -70,9 +70,9 @@ SGLang 在 `srt/arg_groups/memory_hook.py` 90–171 行按 nvidia-smi 报告的�
 默认值选完，[arg_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/engine/arg_utils.py) 3157 行开始四步后处理，顺序固定：
 
 1. **throughput 模式翻倍。**`--performance-mode throughput` 只把用户没设的那一项乘 2。H100 API 默认 8192 / 1024 变成 16384 / 2048；如果你显式传了 `--max-num-seqs 512`，seqs 保持 512，只有预算翻倍。
-2. **关 chunked prefill 时抬预算。**不切 prefill 就必须一步吃下整条 prompt，预算取 max(max_model_len, 预算)。Qwen3-8B 的 max_model_len 40960，预算直接变成 40960。
-3. **预算不超过 seqs × max_model_len。**上下文很短、seqs 又小的部署里，预算再大也凑不满。
-4. **seqs 不超过预算。**每条请求一步至少一个 token，seqs 大于预算没有意义。
+2. **关 chunked prefill 时抬预算**。不切 prefill 就必须一步吃下整条 prompt，预算取 max(max_model_len, 预算)。Qwen3-8B 的 max_model_len 40960，预算直接变成 40960。
+3. **预算不超过 seqs × max_model_len**。上下文很短、seqs 又小的部署里，预算再大也凑不满。
+4. **seqs 不超过预算**。每条请求一步至少一个 token，seqs 大于预算没有意义。
 
 最终值在 3233 行打一条 DEBUG 日志 “Defaulting max_num_batched_tokens to …”，要看到它得设 `VLLM_LOGGING_LEVEL=DEBUG`。INFO 级别的 `non-default args` 只列你显式传过的参数，没传的 max_num_seqs 不会出现在里面。
 
@@ -90,7 +90,7 @@ max_model_len 很短时 tokens 会被 max_num_seqs × max_model_len 截断，例
 
 这一章的结论只有一句：调参前先起一次默认实例，把日志里的实际值抄下来。sweep.sh 的 `defaults` 子命令做的就是这件事。
 
-# 第 3 章 · 显存比例：util 每 0.01 值多少 KV
+# 第 3 章 显存比例：util 每 0.01 值多少 KV
 
 ![util 每加 0.01 只多约 5,760 个 KV token：从 0.92 拧到 0.97 仅多 7%](assets/17-tuning/fig-03.svg)
 
@@ -146,7 +146,7 @@ SGLang 的 `mem_fraction_static` 定义不同：它是权重 + KV 池占整卡�
 
 两家的数不能互抄。vLLM 0.92 是整卡上限，SGLang 0.83 只是静态部分。同样 H100 + Qwen3-8B，两者最后分到的 KV 相差不大，差在谁替激活和图留了余量。
 
-# 第 4 章 · 捕获网格：哪些 batch 走图，哪些走 eager
+# 第 4 章 捕获网格：哪些 batch 走图，哪些走 eager
 
 ![max_num_seqs 1024 而图只捕获到 512：H100 上一半 batch 尺寸走 eager](assets/17-tuning/fig-04.svg)
 
@@ -187,7 +187,7 @@ max_num_seqs 模式            q_len    上限    个数   平均 padding   eage
 
 SGLang 的 decode 网格在 cuda_graph_hook.py 480–532 行：1、2、4、8、12，8 步长到 256，16 步长到 512，再往上 32 步长；开投机时开头更细[[8]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/cuda_graph_hook.py)。上限是第 1 章的 `max_bs`，H100 默认 256。它的文档写得很直接：默认只给小 batch 开图，大 TP 下 512 或 768 也可能有收益，可以调大 `--cuda-graph-max-bs-decode`，同时下调 `--mem-fraction-static` 给图让显存[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/hyperparameter_tuning.mdx)。所以两家默认都没覆盖到 1024 并发，只是 vLLM 的上限高一倍。
 
-# 第 5 章 · 预算：max_num_batched_tokens 与 goodput
+# 第 5 章 预算：max_num_batched_tokens 与 goodput
 
 ![预算 8192 降到 512，ITL p99 从 266 ms 降到 26 ms，TTFT p50 涨 5 倍](assets/17-tuning/fig-05.svg)
 
@@ -251,7 +251,7 @@ SGLang 那几行是 06 章的默认调度：有新的 prefill 就先跑一个 pr
 | 离线批处理，只看吞吐 | ≥ 8192，可开 throughput 模式 | 官方建议 >8192；预算大、步数少，调度开销摊薄 |
 | A100 | 先用默认 2048 再往上试 | PR #17885 实测大预算降吞吐 |
 
-# 第 6 章 · 并发：max_num_seqs 实际受 KV 限制
+# 第 6 章 并发：max_num_seqs 实际受 KV 限制
 
 ![max_num_seqs 过了 256 吞吐不再涨：并发的实际上限是 KV 装得下的约 173 条](assets/17-tuning/fig-06.svg)
 
@@ -284,7 +284,7 @@ KV 一共 399,312 个 token，平均序列约 2,309 token，同时装得下约 1
 
 SGLang 对应的是 `--max-running-requests`，默认不设，由 KV 池大小决定能跑多少条[[3]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py)。它的调度器在接收新请求前会按 `max_new_tokens` 预估未来的 KV 占用，`--schedule-conservativeness` 调这个预估的松紧。官方指南给的判据：离线批处理时日志里 `#queue-req` 在 100–2000、`token usage` > 0.9 才算喂饱。频繁出现 “KV cache pool is full. Retract requests” 就把保守度调到 1.3。排队很多但 usage 低于 0.9（请求经常提前遇到 EOS），调到 0.3[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/hyperparameter_tuning.mdx)。vLLM V1 没有这个旋钮：调度器按块即时分配，KV 不够时直接抢占最晚进入的请求并重算，代价记在 `vllm:num_preemptions`[[13]](https://docs.vllm.ai/en/latest/usage/metrics/)。所以在 vLLM 上判断 seqs 是否过大，看的是抢占计数和 `vllm:kv_cache_usage_perc`。
 
-# 第 7 章 · 准入：过载时快速失败
+# 第 7 章 准入：过载时快速失败
 
 ![过载时拒掉约 10% 的请求，TTFT p99 从 27.2 s 降到 2.1 s](assets/17-tuning/fig-07.svg)
 
@@ -324,7 +324,7 @@ vLLM 的等待队列默认没有上限。到达率超过服务能力后，排队
 
 SGLang 有 `--max-queued-requests`，默认不设，按条数限制 scheduler 的等待队列；开了优先级调度时，新请求可以挤掉队列里优先级更低的请求（scheduler.py 3612 行 `_abort_on_queued_limit`）[[3]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py)。它没有按 token 计的阀门，长短 prompt 混合时条数和 prefill 积压对不上。vLLM 的 token 阀门在这类负载下更贴近 TTFT。
 
-# 第 8 章 · 编译档位：启动时间与稳态性能
+# 第 8 章 编译档位：启动时间与稳态性能
 
 ![-O 档位拿启动时间换稳态性能：O2 打开 FULL 图和融合，O0 什么都不编译](assets/17-tuning/fig-08.svg)
 
@@ -352,7 +352,7 @@ O3  FULL_AND_PIECEWISE  开                   同 O2；当前与 O2 完全相同
 
 SGLang 默认不开 torch.compile，CUDA graph 默认开。`--enable-torch-compile` 是可选项，官方调参指南的说法是它能加速小模型、小 batch[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/hyperparameter_tuning.mdx)。关图分别用 `--disable-decode-cuda-graph` 和 `--disable-prefill-cuda-graph`，旧的 `--disable-cuda-graph` 仍兼容。两家默认的取舍不同：vLLM 默认就编译，启动慢、稳态快；SGLang 默认只捕获图，启动快一些，编译交给用户决定。
 
-# 第 9 章 · 调参顺序与 CPU
+# 第 9 章：调参顺序与 CPU
 
 ![按显存 → 预算 → 并发 → 网格 → 准入 → 启动的顺序调，前一步圈定后一步](assets/17-tuning/fig-09.svg)
 
@@ -383,7 +383,7 @@ SGLang 默认不开 torch.compile，CUDA graph 默认开。`--enable-torch-compi
 
 vLLM V1 是多进程架构：每个 API server、每个 engine core、每张卡的 worker 都是独立进程，DP > 1 时还有一个 DP coordinator。官方文档给的物理核下限是 A + DP + N + (DP > 1 ? 1 : 0)，A 是 API server 个数，默认等于 DP；开了超线程要按 vCPU 翻倍。DP4 TP2 的 8 卡部署至少 17 个物理核[[4]](https://docs.vllm.ai/en/latest/configuration/optimization/)。engine core 跑的是忙循环，对抢核最敏感：06 章的步长模型里每步有 0.8 ms + 每请求 8 µs 的 CPU 开销，被抢核时这部分直接加到 ITL 上。容器里 CPU limit 设得比这个下限低，GPU 利用率上不去，调什么参数都没用。
 
-# 第 10 章 · 对照 SGLang：同一个意图，两套口径
+# 第 10 章 对照 SGLang：同一个意图，两套口径
 
 ![两家旋钮能一一对上但口径不同：vLLM 预算管整步，SGLang 只管 prefill](assets/17-tuning/fig-10.svg)
 
@@ -409,7 +409,7 @@ vLLM V1 是多进程架构：每个 API server、每个 engine core、每张卡�
 
 判断“调得对不对”的信号也不同。SGLang 看日志里的 `#queue-req`、`token usage` 和 retract 警告[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/hyperparameter_tuning.mdx)；vLLM 看 `/metrics` 上的 `vllm:kv_cache_usage_perc`、`vllm:num_preemptions`、`vllm:num_requests_waiting` 和 `vllm:admission_rejections`[[13]](https://docs.vllm.ai/en/latest/usage/metrics/)。下一篇会专门讲这些指标的口径。
 
-# 第 11 章 · 真机实验
+# 第 11 章：真机实验
 
 ![一块卡、一份负载、一张记录表：本章每个结论都有一条复现命令](assets/17-tuning/fig-11.svg)
 

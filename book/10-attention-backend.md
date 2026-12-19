@@ -6,7 +6,7 @@
 >
 > **代码**：[10-attention-backend](../10-attention-backend)。sim_backend_select.py 只依赖标准库，按源码复刻了 CUDA 平台的候选顺序（`_get_backend_priorities`）、逐项校验（`validate_configuration`）、选择日志和 block 挤占告警、各后端的首选 block 与 CUDA graph 支持级别，另外算了 MLA 两条路径的 FLOPs / 字节、每 token KV，以及 SGLang 的 `get_default_attn_backend`。test_sim_backend_select.py 有 24 个单测。backend_matrix.md 是逐行对照表和能力表。gpu_backend_bench.sh 在一张卡上切换后端，抓选择日志并跑延迟和服务基准。文中的选择结果、拒绝原因、block、FLOPs 和 KV 字节数都来自这个脚本。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 注意力后端不覆盖全部计算
 
@@ -16,17 +16,17 @@ block-size 与 FP8 KV 组合须逐模型验证；混合分配可能改变对齐�
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **decode 注意力是带宽活，prefill 是算力活，内核好坏直接决定 TPOT。**Qwen3-8B 在 8192 上下文 decode 一个 token，单层注意力只有 0.134 GFLOP，却要读 32 MiB KV，算术强度 4.0 FLOP/B，H100 BF16 的拐点是 295。这一步谁更接近显存带宽上限，谁就赢。
+1. **decode 注意力是带宽活，prefill 是算力活，内核好坏直接决定 TPOT**。Qwen3-8B 在 8192 上下文 decode 一个 token，单层注意力只有 0.134 GFLOP，却要读 32 MiB KV，算术强度 4.0 FLOP/B，H100 BF16 的拐点是 295。这一步谁更接近显存带宽上限，谁就赢。
 2. **一个后端是四件套。**`AttentionBackend` 是工厂，声明名字、dtype、KV dtype、block、CC。`AttentionMetadataBuilder.build` 每步在 CPU 上把通用元数据翻译成内核要的格式。`AttentionImpl.forward` 每层调内核。KV 写入单独拆成 `do_kv_cache_update`，也是 torch.compile 的切点。
-3. **选择器按优先级逐个问“你行不行”，第一个说行的赢。**用户给了 `--attention-backend` 就只验那一个，不合法直接报错；否则按 SM 架构写死的顺序走一遍 `validate_configuration`，日志括号里列出全部合法候选。
-4. **Blackwell 让 FlashInfer 打头，其他卡 FlashAttention 打头。**MLA 在 SM10x 上是 FLASHINFER_MLA → TOKENSPEED_MLA → CUTLASS_MLA → …，在 Hopper 上是 FLASH_ATTN_MLA → FLASHMLA → …，SM12x 只有 TRITON_MLA。
-5. **FP8 KV 和 attention sinks 是两把最常见的剪刀。**A100 上 FP8 KV 让 FA2 出局，换成 FLASHINFER。fp8_e5m2 在任何卡上都不被 FA 接受。gpt-oss 带 sinks，A100 上只剩 TRITON_ATTN。开 batch invariance，FlashInfer 出局。
-6. **不要随手给 --block-size。**不给时后端自己挑首选：FLASHINFER_MLA 32、FLASHMLA 64、CUTLASS_MLA 128。DeepSeek-V3 在 B200 上给 16，FLASHINFER_MLA 和 CUTLASS_MLA 都出局，只剩 TRITON_MLA，日志会告警。
-7. **后端决定 FULL CUDA graph 保得住多少。**FA3、Triton、FLASHINFER_MLA 是 ALWAYS，要 FULL 给 FULL。FA2、FlashInfer、FLASHMLA 是 UNIFORM_BATCH，降到 F&P。CUTLASS_MLA 和拿不到 cubin 的 FlashInfer 只支持单 token decode，开 EAGLE k=3 就掉回 PIECEWISE。
-8. **MLA 其实是两种注意力。**decode 把 W_UK 吸收进 query，128 个头共享一条 576 维的潜向量，本质是 MQA，8192 上下文时算术强度 245 FLOP/B，已经贴近 H100 拐点；prefill 把潜向量解压成每头 K/V 走 MHA。s 个新 token 看 8192 上下文时，s 在 128 到 256 之间两条路径的 FLOPs 交叉。DeepSeek-V3 每 token KV 70,272 字节，只有存 MHA 的 1/71.1。
-9. **SGLang 常常选不同的内核。**Qwen3-8B 在 A100 上 SGLang 默认 flashinfer、vLLM 默认 FLASH_ATTN。H100 上两边都是 FA3，但 SGLang 一开 EAGLE topk>1 就换 flashinfer。B200 上 SGLang 走 trtllm_mha / trtllm_mla。两边都拿 Triton 兜底：vLLM 的 Triton 后端约 800 行，长 decode 在 H100 上做到 FA3 的 100.7%。
+3. **选择器按优先级逐个问“你行不行”，第一个说行的赢**。用户给了 `--attention-backend` 就只验那一个，不合法直接报错；否则按 SM 架构写死的顺序走一遍 `validate_configuration`，日志括号里列出全部合法候选。
+4. **Blackwell 让 FlashInfer 打头，其他卡 FlashAttention 打头**。MLA 在 SM10x 上是 FLASHINFER_MLA → TOKENSPEED_MLA → CUTLASS_MLA → …，在 Hopper 上是 FLASH_ATTN_MLA → FLASHMLA → …，SM12x 只有 TRITON_MLA。
+5. **FP8 KV 和 attention sinks 是两把最常见的剪刀**。A100 上 FP8 KV 让 FA2 出局，换成 FLASHINFER。fp8_e5m2 在任何卡上都不被 FA 接受。gpt-oss 带 sinks，A100 上只剩 TRITON_ATTN。开 batch invariance，FlashInfer 出局。
+6. **不要随手给 --block-size**。不给时后端自己挑首选：FLASHINFER_MLA 32、FLASHMLA 64、CUTLASS_MLA 128。DeepSeek-V3 在 B200 上给 16，FLASHINFER_MLA 和 CUTLASS_MLA 都出局，只剩 TRITON_MLA，日志会告警。
+7. **后端决定 FULL CUDA graph 保得住多少**。FA3、Triton、FLASHINFER_MLA 是 ALWAYS，要 FULL 给 FULL。FA2、FlashInfer、FLASHMLA 是 UNIFORM_BATCH，降到 F&P。CUTLASS_MLA 和拿不到 cubin 的 FlashInfer 只支持单 token decode，开 EAGLE k=3 就掉回 PIECEWISE。
+8. **MLA 其实是两种注意力**。decode 把 W_UK 吸收进 query，128 个头共享一条 576 维的潜向量，本质是 MQA，8192 上下文时算术强度 245 FLOP/B，已经贴近 H100 拐点；prefill 把潜向量解压成每头 K/V 走 MHA。s 个新 token 看 8192 上下文时，s 在 128 到 256 之间两条路径的 FLOPs 交叉。DeepSeek-V3 每 token KV 70,272 字节，只有存 MHA 的 1/71.1。
+9. **SGLang 常常选不同的内核**。Qwen3-8B 在 A100 上 SGLang 默认 flashinfer、vLLM 默认 FLASH_ATTN。H100 上两边都是 FA3，但 SGLang 一开 EAGLE topk>1 就换 flashinfer。B200 上 SGLang 走 trtllm_mha / trtllm_mla。两边都拿 Triton 兜底：vLLM 的 Triton 后端约 800 行，长 decode 在 H100 上做到 FA3 的 100.7%。
 
-# 第 1 章 · 为什么注意力要单独做成后端
+# 第 1 章：为什么注意力要单独做成后端
 
 ## 1.1 从 FlashAttention 开始：注意力的瓶颈是搬数据
 
@@ -54,7 +54,7 @@ vLLM 在 CUDA 上常见的稠密后端有四个：FLASH_ATTN（vLLM 自己 fork 
 
 SGLang 的注册表在 attention_registry.py[[10]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/attention_registry.py)，名字是小写的 fa3、fa4、flashinfer、triton、trtllm_mha、trtllm_mla、flashmla、cutlass_mla、aiter 等，同样由 `--attention-backend` 指定；它还允许 `--prefill-attention-backend` 和 `--decode-attention-backend` 分别指定，按 forward mode 分派[[11]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/attention/hybrid_attn_backend.py)。vLLM 没有这个开关，prefill 和 decode 的分工是后端内部的事，第 9 章会看到 MLA 是怎么做的。
 
-# 第 2 章 · 一个后端的四件套
+# 第 2 章：一个后端的四件套
 
 ![一个注意力后端是四件套：启动时选一次类，每步建一次元数据，每层调一次内核](assets/10-attention-backend/fig-01.svg)
 
@@ -94,7 +94,7 @@ builder 还声明两件影响 runner 的事。一是 `_cudagraph_support`，即�
 
 还有一个已经消失的东西要提一句：cascade attention。它曾经让共享长前缀的一批请求先对前缀做一次注意力、再各自对后缀做一次，再合并；0d6f92a 里 runner 只留下一行 `self.cascade_attn_enabled = False` 和一句注释“cascade attention has been removed”（539 行）。前缀共享的收益现在主要靠 prefix caching 省 prefill，decode 内核这一侧已经不再靠它省带宽。
 
-# 第 3 章 · 选择器：按顺序问“你行不行”
+# 第 3 章 选择器：按顺序问“你行不行”
 
 ![选择器只做一件事：按优先级逐个问“你行不行”，第一个说行的赢](assets/10-attention-backend/fig-02.svg)
 
@@ -136,7 +136,7 @@ builder 还声明两件影响 runner 的事。一是 `_cudagraph_support`，即�
 
 选择结束后 `update_block_size_for_backend`（[interface.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/platforms/interface.py) 755–785 行）处理 block。用户没给 `--block-size` 时取 `backend.get_preferred_block_size(16)`：默认 16 能用就用 16，否则取支持列表里最小的；结果不是 16 时打 `Setting kv cache block size to %d for %s backend(s).`（782 行）。用户给了 block、并且排在前面的后端唯一的拒绝原因是 `block_size not supported` 时，495–510 行打一条 WARNING，第 6 章展开。
 
-# 第 4 章 · 候选顺序：按架构写死
+# 第 4 章 候选顺序：按架构写死
 
 ![优先级按 SM 架构写死：Blackwell 让 FlashInfer 打头，其他卡 FlashAttention 打头](assets/10-attention-backend/fig-03.svg)
 
@@ -165,7 +165,7 @@ MLA 还有第二个选择器：prefill 段用什么内核。`get_mla_prefill_bac
 
 候选顺序是 vLLM 维护者对“典型负载下谁更快、谁更稳”的判断，写死在代码里，不会根据你的负载动态调整。它解释了默认行为，但不等于你的场景下的最优解：长上下文小 batch、短上下文大 batch、投机解码、FP8 KV，排第一的后端都可能不是最快的。第 10 章的基准脚本就是为了在你的卡上把候选逐个跑一遍。
 
-# 第 5 章 · 能力矩阵：哪些条件会换掉后端
+# 第 5 章 能力矩阵：哪些条件会换掉后端
 
 ![同一个模型换卡、换 KV dtype，自动选择就会换后端：FP8 和 sinks 是两把最常见的剪刀](assets/10-attention-backend/fig-04.svg)
 
@@ -220,7 +220,7 @@ A100 上跑 gpt-oss，只有 Triton 一条路。这也是 Triton 后端存在的
 
 head_size 也会筛：FA 要求能被 8 整除且不超过 256（FA4 可到 512），FlashInfer 只认 64 / 128 / 256 / 512，Triton 要求 ≥ 32。MLA 层传给选择器的 head_size 是 kv_lora_rank + qk_rope_head_dim，DeepSeek-V3 为 512 + 64 = 576，这个数只有 MLA 后端认。FLASH_ATTN_MLA 的 `supports_combination` 还要求 FA3 + SM90，所以它只在 Hopper 上出现；FLASHMLA 稠密内核也只在 Hopper 上合法，上游 FlashMLA 的 README 记录了它在 H800 上 660 TFLOPS 的成绩，2026 年 9 月 30 日的更新把 Hopper 稠密内核移出了上游主线（旧代码留在 ba89a34）[[14]](https://github.com/deepseek-ai/FlashMLA)，vLLM 用的是自己固定在 e2afa5fd 的 fork，Hopper 上照常可用。
 
-# 第 6 章 · block size：框架 block 和内核 block 解耦
+# 第 6 章 block size：框架 block 和内核 block 解耦
 
 ![手写 --block-size 16 能把 B200 上的 DeepSeek-V3 从 FlashInfer MLA 打回 Triton](assets/10-attention-backend/fig-05.svg)
 
@@ -263,7 +263,7 @@ DeepSeek-V3 在 B200 上自动选择 FLASHINFER_MLA，日志会多一行 `Settin
 
 默认路径已经让后端选首选 block，大多数时候不需要手动给。会让人想改 block 的场景主要是：KV 连接器或卸载方案按某个块大小做传输和哈希（VLLM-14、VLLM-15），PD 两端要求 block 一致，或者想用更大的 block 降低 block table 长度。这时先确认目标后端支持这个尺寸，再看启动日志有没有 `precluded` 那行；有，就说明你在用性能换兼容。
 
-# 第 7 章 · CUDA graph 能力：后端决定 FULL 保得住多少
+# 第 7 章 CUDA graph 能力：后端决定 FULL 保得住多少
 
 ![后端决定 FULL CUDA graph 保得住多少：USTD 后端一开投机解码就掉回 PIECEWISE](assets/10-attention-backend/fig-06.svg)
 
@@ -306,7 +306,7 @@ CUTLASS_MLA (B200)               UNIFORM_SINGLE_TOKEN_DECODE  FULL_AND_PIECEWISE
 
 第 2 章说过，支持多 token decode 的后端会把 reorder 阈值抬到 1 + k。这和 CG 级别是一体的：阈值决定哪些请求进 decode 段，CG 级别决定 decode 段能不能进整图。MLA 后端用 `query_len_support` 表达这一点：FLASH_ATTN_MLA 和 FLASHINFER_MLA 是 VARLEN，FLASHMLA 和 TRITON_MLA 是 UNIFORM，只支持单 token 的是 SINGLE_ONLY，这时阈值强制为 1（mla_attention.py 2503–2512 行）。第 9 章会看到，MLA 后端把这个阈值设得远大于投机步数，有更深的用意。
 
-# 第 8 章 · 元数据构建：把 CPU 活挪到图外
+# 第 8 章 元数据构建：把 CPU 活挪到图外
 
 ![FA3 在 build 里预算调度，FlashInfer 在 plan 里预算调度：都是把 CPU 活挪到图外](assets/10-attention-backend/fig-07.svg)
 
@@ -328,7 +328,7 @@ FlashInfer 的 API 天生分两段：`plan()` 在 CPU 上根据 indptr、last_pa
 
 SGLang 的 FlashInfer 后端同样走 plan / run，并为 CUDA graph 预分配 indptr 缓冲区、在回放前调 `init_forward_metadata_replay_cuda_graph` 填充；FA3 后端则自己维护 page table 和 cu_seqlens。两边在这一层的差别不大，差别主要在选谁，第 10 章看。
 
-# 第 9 章 · MLA：一个后端里的两种注意力
+# 第 9 章 MLA：一个后端里的两种注意力
 
 ![MLA 的后端其实在两条路径间切换：decode 吸收 W_UK 走 MQA，prefill 解压成 MHA](assets/10-attention-backend/fig-08.svg)
 
@@ -387,7 +387,7 @@ s=    1 ctx= 8192  MHA      275.5  MQA        2.3  MQA/MHA  0.01
 
 SGLang 的 DeepSeek 实现把同一个问题放在模型侧：`attention_backend_handler.py` 108–141 行每个 batch 选一次计算路径[[17]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/models/deepseek_common/attention_backend_handler.py)。在 piecewise / breakable CUDA graph 里或开了 context parallel 时走 MLA（吸收）。无投机的 extend，且前缀长度达到 `chunked_prefix_cache_threshold` 或根本没有前缀时，走 MHA_ONE_SHOT（总长不超过一个 chunk 的容量）或 MHA_CHUNKED_KV（分块读历史 KV 再合并）。其余走 MLA。vLLM 是按 token 切分，同一个 batch 里 decode 和 prefill 各走各的；SGLang 是按 batch 选，规则里多了前缀长度这个维度。两边都承认同一个事实：MLA 没有一条路径能在所有 s 上都最优。
 
-# 第 10 章 · 对照 SGLang，动手核对
+# 第 10 章：对照 SGLang，动手核对
 
 ![同一张卡上 SGLang 和 vLLM 常常选不同的内核：两边的默认值都是踩坑踩出来的](assets/10-attention-backend/fig-09.svg)
 

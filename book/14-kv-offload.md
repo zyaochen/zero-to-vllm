@@ -1,12 +1,12 @@
 # VLLM-14｜规模｜KV 卸载与连接器：CPU 卸载、LMCache 与 Mooncake
 
-> 🎯 **这篇文档解决什么问题**：一台 H100 跑 Llama-3.1-8B，GPU 池装 45 万 token，接 32 个 agentic 会话，每个会话到第 30 轮已经 7.7 万 token。前缀缓存的命中率从单会话的 90% 掉到 27.6%，剩下的每轮都在重算几万 token 的 prefill。加 `--kv-offloading-size 32` 不见效，加到 256 每轮 prefill 快了将近 7 倍。换成 4 卡 TP 时同样的数要写 1024。接了 Mooncake 以后 decode 实例看不到池里的命中。我们把这些现象放进同一本账：CPU 层要比 GPU 池大多少、搬回来比重算便宜多少、请求在调度器里怎么等外部 KV，以及多个连接器叠在一起时谁说了算。
+> 🎯 **这篇文档解决什么问题**：一台 H100 跑 Llama-3.1-8B，GPU 池装 450k token，接 32 个 agentic 会话，每个会话到第 30 轮已经 77k token。前缀缓存的命中率从单会话的 90% 掉到 27.6%，剩下的每轮都在重算几万 token 的 prefill。加 `--kv-offloading-size 32` 不见效，加到 256 每轮 prefill 快了将近 7 倍。换成 4 卡 TP 时同样的数要写 1024。接了 Mooncake 以后 decode 实例看不到池里的命中。我们把这些现象放进同一本账：CPU 层要比 GPU 池大多少、搬回来比重算便宜多少、请求在调度器里怎么等外部 KV，以及多个连接器叠在一起时谁说了算。
 >
 > **使用方式**：第 1、2 章算容量和时间。第 3 章讲块布局为什么决定卸载快慢。第 4、5 章是并发会话数 × CPU 容量和淘汰策略的模拟。第 6 章把一个请求在调度器里等外部 KV 的过程逐步走一遍。第 7 章讲 MultiConnector 的优先级规则和失败策略。第 8 章讲分层卸载框架。第 9 章讲 LMCache 和 Mooncake 两种外部池。第 10 章是指标、SGLang HiCache 对照和真机实验。
 >
 > **代码**：[14-kv-offload](../14-kv-offload)。sim_offload.py 有 7 个场景：三级容量与两边容量参数的单位、回迁和重算的逐 token 时间账、新旧块布局的物理块大小、会话数 × CPU 容量的分级命中、LRU / ARC / store_threshold 在扫描负载下的对比、逐行移植调度器与连接器判定逻辑的请求生命周期、SGLang HiCache 的容量与阈值。14 个单测钉住 MultiConnector 的首个命中和 None 规则、同步预算至少留 1 个 token、整段命中回退 1 个 token、不满块尾巴的处理、博客表格里的物理块大小、ARC 的 ghost 调整等。offload_matrix.md 是源码行号表，serve_offload.sh 目前只开放双模型的 base、bench 和 sgl_base 入口；原连接器分支保留作历史实现参考，在 GDN 状态恢复核验前停止执行。基线入口也须核对当前引擎与硬件支持，本章未提供双模型卸载实测结果。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 卸载需要覆盖混合状态
 
@@ -16,18 +16,18 @@ serve_offload.sh 保留双模型基线和观测入口；连接器分支在状态
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **本章模拟中，CPU 层小于 GPU 池时没有新增命中。**模拟按写穿和两层内容重叠计算：CPU 层为 32 GiB、GPU 池为 56 GiB 时，测试覆盖的会话数下 CPU 命中均为 0。这一结果依赖模拟的访问序列和淘汰方式，不能推广为所有卸载实现的必要条件。实际部署需结合选择性写入、块驻留和复用距离，比较新增命中与传输开销。
-2. **搬回来比重算便宜一个数量级，而且越长越划算。**Llama-3.1-8B 每 token 重算 32 µs，PCIe 回迁 2.6 µs；80K 前缀的一轮请求重算 6.2 s，从 CPU 回迁 0.48 s。反例在小模型和短前缀：Qwen3-0.6B、1K 前缀时 NVMe 回迁 9.6 ms，重算只要 2.7 ms。
-3. **卸载快不快先看一次拷贝有多大。**0.11.0 的布局下一个 16 token 的块在 GPU 上是 64 段 32 KB；0.12.0 起全层连续成一段 2 MB，回迁 80K token 的拷贝次数从 32 万次降到 5000 次。vLLM 博客说这个改动让卸载吞吐涨了一个数量级。
-4. **会话越多，CPU 层的收益越陡，但都有一个门槛。**32 个会话时 128 GiB 只快 1.66 倍，256 GiB 快 6.86 倍；64 个会话要到 512 GiB 才拿到 7.16 倍。容量没到门槛之前，LRU 在多轮负载上会把下一轮马上要用的前缀先淘汰掉。
-5. **一次性长文档会冲掉 LRU，ARC 只挽回一部分，store_threshold=2 挽回得更多。**长文档占一半请求时 LRU 的 CPU 命中 10.7%，ARC 15.7%，store_threshold=2 是 27.1%，写 CPU 的流量还降到四分之一。代价是 store_threshold 只能在单级 CPU 层用。
-6. **外部命中默认是异步的：请求先停下，搬完再排。**连接器返回命中后，请求进入 `WAITING_FOR_REMOTE_KVS`，其它请求照常 decode。`sync_load_budget_bytes` 让短命中当步搬完当步算，但每步每卡有预算，并且必须给请求至少留 1 个 token 去算。
-7. **MultiConnector 看顺序不看长短。**第一个命中大于 0 的子连接器胜出，后面的命中再长也不换；任何一个子连接器说“还不知道”，整个请求本步都不排。本地 CPU 层要放在远端池前面。
-8. **分层卸载以主机内存为中心。**GPU 只和 CPU 层直连，fs、对象存储、p2p 都经 CPU 中转；CPU 层除了做中转暂存，本身也是一层 LRU/ARC 缓存。`canonical_layout` 让 TP=2 和 TP=4 的实例写出同样的 chunk，可以共用一个存储层。
-9. **本地卸载解决容量，共享池解决跨实例。**vLLM × Mooncake 在 Kimi-2.5 的 agentic 回放上把命中率从 1.7% 拉到 92.2%，吞吐 3.8 倍，P50 TTFT 低 46 倍；扩到 60 张卡用 round-robin 路由命中率仍高于 95%。
-10. **SGLang HiCache 默认就有 2 倍的 host 层，vLLM 默认没有。**两边容量参数的单位也不同：vLLM 是 GiB、TP 组合计，SGLang 是 GB（1e9）、每 rank。SGLang 有三道硬阈值和一个 L3 预取超时，超时的代码默认值（1 + 0.25·tok/1024 秒、无上限）和设计文档写的（min(30, 2 + 0.1·tok/1024)）不一样。
+1. **本章模拟中，CPU 层小于 GPU 池时没有新增命中**。模拟按写穿和两层内容重叠计算：CPU 层为 32 GiB、GPU 池为 56 GiB 时，测试覆盖的会话数下 CPU 命中均为 0。这一结果依赖模拟的访问序列和淘汰方式，不能推广为所有卸载实现的必要条件。实际部署需结合选择性写入、块驻留和复用距离，比较新增命中与传输开销。
+2. **搬回来比重算便宜一个数量级，而且越长越划算**。Llama-3.1-8B 每 token 重算 32 µs，PCIe 回迁 2.6 µs；80K 前缀的一轮请求重算 6.2 s，从 CPU 回迁 0.48 s。反例在小模型和短前缀：Qwen3-0.6B、1K 前缀时 NVMe 回迁 9.6 ms，重算只要 2.7 ms。
+3. **卸载快不快先看一次拷贝有多大**。0.11.0 的布局下一个 16 token 的块在 GPU 上是 64 段 32 KB；0.12.0 起全层连续成一段 2 MB，回迁 80K token 的拷贝次数从 32 万次降到 5000 次。vLLM 博客说这个改动让卸载吞吐涨了一个数量级。
+4. **会话越多，CPU 层的收益越陡，但都有一个门槛**。32 个会话时 128 GiB 只快 1.66 倍，256 GiB 快 6.86 倍；64 个会话要到 512 GiB 才拿到 7.16 倍。容量没到门槛之前，LRU 在多轮负载上会把下一轮马上要用的前缀先淘汰掉。
+5. **一次性长文档会冲掉 LRU，ARC 只挽回一部分，store_threshold=2 挽回得更多**。长文档占一半请求时 LRU 的 CPU 命中 10.7%，ARC 15.7%，store_threshold=2 是 27.1%，写 CPU 的流量还降到四分之一。代价是 store_threshold 只能在单级 CPU 层用。
+6. **外部命中默认是异步的：请求先停下，搬完再排**。连接器返回命中后，请求进入 `WAITING_FOR_REMOTE_KVS`，其它请求照常 decode。`sync_load_budget_bytes` 让短命中当步搬完当步算，但每步每卡有预算，并且必须给请求至少留 1 个 token 去算。
+7. **MultiConnector 看顺序不看长短**。第一个命中大于 0 的子连接器胜出，后面的命中再长也不换；任何一个子连接器说“还不知道”，整个请求本步都不排。本地 CPU 层要放在远端池前面。
+8. **分层卸载以主机内存为中心**。GPU 只和 CPU 层直连，fs、对象存储、p2p 都经 CPU 中转；CPU 层除了做中转暂存，本身也是一层 LRU/ARC 缓存。`canonical_layout` 让 TP=2 和 TP=4 的实例写出同样的 chunk，可以共用一个存储层。
+9. **本地卸载解决容量，共享池解决跨实例**。vLLM × Mooncake 在 Kimi-2.5 的 agentic 回放上把命中率从 1.7% 拉到 92.2%，吞吐 3.8 倍，P50 TTFT 低 46 倍；扩到 60 张卡用 round-robin 路由命中率仍高于 95%。
+10. **SGLang HiCache 默认就有 2 倍的 host 层，vLLM 默认没有**。两边容量参数的单位也不同：vLLM 是 GiB、TP 组合计，SGLang 是 GB（1e9）、每 rank。SGLang 有三道硬阈值和一个 L3 预取超时，超时的代码默认值（1 + 0.25·tok/1024 秒、无上限）和设计文档写的（min(30, 2 + 0.1·tok/1024)）不一样。
 
-# 第 1 章 · 容量：每一级能放多少
+# 第 1 章 容量：每一级能放多少
 
 ![CPU 层要比 GPU 池大才有用：128 GiB 才多装 13 个 agentic 会话](assets/14-kv-offload/fig-01.svg)
 
@@ -77,7 +77,7 @@ vLLM 的卸载是写穿式的：块一算完就异步拷到 CPU，GPU 上那一�
 
 SGLang 用 `--hicache-ratio` 把这条规则写死在参数里：比例必须大于 1，cache 模式默认 2.0[[3]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/memory.py)。它默认的写策略也是 write_through，host 层里“GPU 没有而 host 有”的部分同样只是 host 减 GPU，默认是 55.9 GiB。
 
-# 第 2 章 · 时间账：搬回来还是重算
+# 第 2 章 时间账：搬回来还是重算
 
 ![搬回来比重算便宜一个数量级：8B 每 token 重算 32 µs，PCIe 回迁 2.6 µs](assets/14-kv-offload/fig-02.svg)
 
@@ -130,7 +130,7 @@ SGLang 用 `--hicache-ratio` 把这条规则写死在参数里：比例必须大
 
 有两个反例要记住。第一，小模型配慢介质：0.6B 的 1K 前缀从 NVMe 搬要 9.6 ms，重算 2.7 ms，到 32K 才勉强打平。第二，再快的介质也有固定开销：查表、分配块、发起传输、多等一步调度，这些在短前缀上会吃掉全部收益。vLLM 的应对是每请求的 `max_load_tokens`（放在 `kv_transfer_params` 里，实验特性），设成 0 就不从外部加载，GPU 前缀缓存照常用[[2]](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)；SGLang 的应对是硬阈值，host 命中少于 10 个 token 不搬，L3 命中少于 256 token 不预取（第 10 章）。
 
-# 第 3 章 · 布局：一次拷贝有多大
+# 第 3 章 布局：一次拷贝有多大
 
 ![卸载快不快先看块多大：新布局把 64 段 32 KB 并成一段 2 MB](assets/14-kv-offload/fig-03.svg)
 
@@ -168,7 +168,7 @@ GPU 和 CPU 之间搬数据有两种做法：发 `cudaMemcpyAsync` 交给拷贝�
 
 vLLM 选了 DMA，前提就是 3.1 节的大块布局。SGLang 的默认是 `--hicache-io-backend kernel`，配 `--hicache-mem-layout page_first`；它的最佳实践文档在 PD 和存储后端的示例里改成 `direct` + `page_first_direct`[[5]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/hicache_best_practices.mdx)。两边的选择和各自的布局是配套的，不能单独比哪种 I/O 后端更好。
 
-# 第 4 章 · 分级命中：会话数 × CPU 容量
+# 第 4 章 分级命中：会话数 × CPU 容量
 
 ![会话越多越要大 CPU 层：32 个会话 256 GiB 时每轮 prefill 快 6.9 倍](assets/14-kv-offload/fig-04.svg)
 
@@ -225,7 +225,7 @@ tiers 场景把 GPU 池切成 893 个 512 token 的 chunk，CPU 层用同样粒�
 
 这个模拟没有建模传输排队和与计算的重叠，也没有建模 GPU 池里的 decode 占用，绝对值只做量级参考。它要说明的只有两件事：CPU 层的收益对容量是阶跃的，门槛由“同时活跃的会话总量”决定；在门槛附近，淘汰策略开始起作用。
 
-# 第 5 章 · 淘汰：LRU、ARC 与 store_threshold
+# 第 5 章 淘汰：LRU、ARC 与 store_threshold
 
 ![一次性长文档会把 LRU 冲掉，store_threshold=2 比 ARC 管用](assets/14-kv-offload/fig-05.svg)
 
@@ -266,7 +266,7 @@ vLLM 的实现在 [arc.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vll
 
 淘汰策略可以外挂：实现 `CachePolicy` 的 `insert(key, chunk, req_context)`，在 `kv_connector_extra_config` 里写 `eviction_policy` 为类名、`cache_policy_module_path` 为模块路径，不用改 vLLM。`req_context.get_offload_key_position(key)` 能拿到 key 在请求里的位置，可以据此做“越靠前越晚淘汰”的前缀感知策略[[2]](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)。
 
-# 第 6 章 · 生命周期：请求怎么等外部 KV
+# 第 6 章 生命周期：请求怎么等外部 KV
 
 ![外部命中走异步：请求先停在 WAITING_FOR_REMOTE_KVS，搬完才回到 WAITING](assets/14-kv-offload/fig-06.svg)
 
@@ -320,7 +320,7 @@ step 1 是调度器 1104–1175 行。本地命中 20,008 不是块对齐的，`
 
 同步预算由 `_reserve_sync_load`（scheduler.py 1327–1351 行）管：预算按字节、每步、每卡。放得下的命中当步搬当步算，省掉一步调度的等待。放不下的，或者命中后一个 token 都不剩的（C3 正是这种情况：命中 4,096、prompt 4,096），继续走异步。文档的描述是“Hits that don't fit the remaining budget, or would leave nothing to compute, stay async”[[2]](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)。默认 0，即全部异步。打开它适合短前缀、高命中的负载；预算设大了，一步里塞进太多同步拷贝，会拖慢这一步里所有请求的 decode。
 
-# 第 7 章 · 组合：MultiConnector 与失败策略
+# 第 7 章 组合：MultiConnector 与失败策略
 
 ![MultiConnector 按顺序选第一个有命中的，任何一个说"还不知道"就整体等](assets/14-kv-offload/fig-07.svg)
 
@@ -364,7 +364,7 @@ return to_return
 
 `kv_load_failure_policy` 在 [kv_transfer.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/kv_transfer.py) 88 行，默认 `fail`。本地 CPU 层几乎不会失败，fail 没问题。远端池会掉节点、会超时，建议改成 `recompute`：调度器把 `num_computed_tokens` 截到第一个坏块之前，`_update_waiting_for_remote_kv` 只登记有效前缀，剩下的本地重算。这个请求的 TTFT 退回全量 prefill，但不会报错。OffloadingConnector 对加载失败过的请求还会把后续命中置 0（1305 行的 `req_status.load_failed`），不会反复失败。
 
-# 第 8 章 · 分层卸载：CPU 之外的层
+# 第 8 章 分层卸载：CPU 之外的层
 
 ![分层卸载以主机内存为中心：GPU 只和 CPU 直连，fs / obj / p2p 都经 CPU 中转](assets/14-kv-offload/fig-08.svg)
 
@@ -397,13 +397,13 @@ return to_return
 
 它带来两个能力：TP=2 的 prefiller 和 TP=4 的 decoder 共享同一个存储命名空间；MLA 或 KV 头数少于 TP 的 GQA 模型，各 rank 持有相同的 KV，规范布局下轮流存，CPU 层只留一份。限制也写在文档里：共享一个层的所有实例都要开。只支持 TP，不支持 PP、PCP、DCP。不支持 packed 和 cross-layer 布局。映射不了的层启动时直接报错。每次拷贝都变成 scatter/gather，有额外开销，用不到上面两个能力就别开。
 
-# 第 9 章 · 外部池：LMCache 与 Mooncake
+# 第 9 章 外部池：LMCache 与 Mooncake
 
 ![本地卸载有两道墙：容量和跨实例，共享池把 agentic 命中率从 1.7% 拉到 92.2%](assets/14-kv-offload/fig-09.svg)
 
 ## 9.1 本地卸载的两道墙
 
-Mooncake 博客把本地卸载的局限说成两条[[1]](https://vllm.ai/blog/2026-05-06-mooncake-store)。一是容量：Kimi-2.5 FP8 的 10 万 token KV 约 3.8 GB，单机 DRAM 装不下几百个长会话（第 4 章 128 个会话的那一行）。二是跨实例：负载均衡把同一个会话的下一轮发到另一台机器，本地 CPU 层里的前缀用不上。路由做前缀亲和能缓解第二条，但会让负载不均。共享池把两个问题一起解决：池是全局的，容量是所有节点的 DRAM/SSD 之和，路由可以只看负载。
+Mooncake 博客把本地卸载的局限说成两条[[1]](https://vllm.ai/blog/2026-05-06-mooncake-store)。一是容量：Kimi-2.5 FP8 的 100k token KV 约 3.8 GB，单机 DRAM 装不下几百个长会话（第 4 章 128 个会话的那一行）。二是跨实例：负载均衡把同一个会话的下一轮发到另一台机器，本地 CPU 层里的前缀用不上。路由做前缀亲和能缓解第二条，但会让负载不均。共享池把两个问题一起解决：池是全局的，容量是所有节点的 DRAM/SSD 之和，路由可以只看负载。
 
 ## 9.2 Mooncake
 
@@ -442,7 +442,7 @@ LMCache 团队早先的 CacheGen（SIGCOMM 2024）解决的是另一半问题：
 | 多机、RDMA、PD 分离 | MultiConnector[MooncakeConnector, MooncakeStoreConnector] | 全局池，路由不必做前缀亲和 |
 | 要跨 vLLM / SGLang 共享，或要独立运维 KV | LMCache MP | KV 归独立进程 |
 
-# 第 10 章 · 指标、SGLang 对照与真机实验
+# 第 10 章：指标、SGLang 对照与真机实验
 
 ![SGLang HiCache 用比例和三道阈值管 CPU 层，vLLM 用绝对容量、没有硬阈值](assets/14-kv-offload/fig-10.svg)
 

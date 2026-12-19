@@ -6,7 +6,7 @@
 >
 > **代码**：[20-contrib](../20-contrib)。sim_plugins.py 照抄两边的插件加载逻辑，离线推演进程次数、白名单解析、endpoint 四道关、平台冲突、失败传播、hook 顺序和 bench 缓存命中。ci_select.py 复刻 vllm-project/ci-infra 的 step 选择逻辑和 SGLang 的测试注册解析。pr_lint.py 在提 PR 前检查标题、DCO、AI 署名、RFC 门槛和文档提示。60 个单测钉住这些结论。plugin_demo/ 是能 `pip install -e` 的插件包，locate.sh 和 contrib.sh 是按段复制的命令清单。模拟器和单测只用 Python 标准库。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 源码定位先分模型实现
 
@@ -16,18 +16,18 @@
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **general 插件每个进程都要跑一次。**TP=4 的 `vllm serve` 首次启动时，`register()` 在 API server、modelinfo 子进程、EngineCore 和 4 个 worker 里各跑一次，共 7 次；SGLang 是 Engine 主进程、4 个 scheduler 和 detokenizer，共 6 次。register() 必须幂等。
+1. **general 插件每个进程都要跑一次**。TP=4 的 `vllm serve` 首次启动时，`register()` 在 API server、modelinfo 子进程、EngineCore 和 4 个 worker 里各跑一次，共 7 次；SGLang 是 Engine 主进程、4 个 scheduler 和 detokenizer，共 6 次。register() 必须幂等。
 2. **`VLLM_PLUGINS` 只按逗号切，不 strip。**`"a, b"` 里的第二个名字是 `" b"`，匹配不上任何插件；`""` 解析成 `[""]`，什么都不加载。SGLang 先 strip 再丢掉空串，`""` 等于没设。
-3. **endpoint 插件要显式放行。**没设 `VLLM_PLUGINS` 时只打一行提示，不挂路由；放行之后还要过 `required_tasks`。路由挂上之后，没有 engine 返回 503，worker 上没有对应方法返回 500。
-4. **插件出错时，vLLM 起不来，SGLang 照常起。**vLLM 的 general 插件 `func()` 外面没有 try；SGLang 每个插件包在 try 里，代价是插件缺席只留一行日志。
-5. **SGLang 有通用 hook，vLLM 没有。**SGLang 的 REPLACE 排在最里层，其余按注册顺序向外包，最后注册的最先执行。vLLM 改行为靠三条专用通道：ModelRegistry、`CustomOp.register_oot` 和 `--worker-extension-cls`。
-6. **vLLM 的 CI 按路径选 step。**改一行插件加载器会拉起 39 个 NVIDIA step，GPU·分钟上限 2175。改一个 .cu 文件触发 run_all，154 个 step，上限 7481。只改文档时整条流水线跳过。
-7. **依赖少写一个 .py，这个 step 就再也不会被那个文件触发。**匹配只认“相等”或“以 dep/ 开头”。0d6f92a 的 yaml 里有 10 条这样的依赖。
-8. **SGLang 把测试分配写在测试文件里。**文件顶部的 `register_*_ci()` 用 AST 解析，不执行；新加的 PR 测试，est_time × 卡数不能超过 1200，超出要挪去 nightly 或写 `ci-cost-override:`。
-9. **两边的 PR 标题规则互不兼容。**vLLM 只查“方括号标签 + 空格 + 描述”；SGLang 要求 `[Type] scope: title`，Type 只有 8 个。vLLM 要求每个 commit 带 DCO 签名，超过 500 行先开 RFC。
-10. **同一服务、同一 seed 复跑 bench，第二轮会命中第一轮留下的前缀缓存。**数据量不超过 KV 容量时命中率 98.4%，单条 prefill 从 34.5 ms 降到 6.3 ms。A/B 之间要换 seed、重置缓存或重启服务。
+3. **endpoint 插件要显式放行**。没设 `VLLM_PLUGINS` 时只打一行提示，不挂路由；放行之后还要过 `required_tasks`。路由挂上之后，没有 engine 返回 503，worker 上没有对应方法返回 500。
+4. **插件出错时，vLLM 起不来，SGLang 照常起**。vLLM 的 general 插件 `func()` 外面没有 try；SGLang 每个插件包在 try 里，代价是插件缺席只留一行日志。
+5. **SGLang 有通用 hook，vLLM 没有**。SGLang 的 REPLACE 排在最里层，其余按注册顺序向外包，最后注册的最先执行。vLLM 改行为靠三条专用通道：ModelRegistry、`CustomOp.register_oot` 和 `--worker-extension-cls`。
+6. **vLLM 的 CI 按路径选 step**。改一行插件加载器会拉起 39 个 NVIDIA step，GPU·分钟上限 2175。改一个 .cu 文件触发 run_all，154 个 step，上限 7481。只改文档时整条流水线跳过。
+7. **依赖少写一个 .py，这个 step 就再也不会被那个文件触发**。匹配只认“相等”或“以 dep/ 开头”。0d6f92a 的 yaml 里有 10 条这样的依赖。
+8. **SGLang 把测试分配写在测试文件里**。文件顶部的 `register_*_ci()` 用 AST 解析，不执行；新加的 PR 测试，est_time × 卡数不能超过 1200，超出要挪去 nightly 或写 `ci-cost-override:`。
+9. **两边的 PR 标题规则互不兼容**。vLLM 只查“方括号标签 + 空格 + 描述”；SGLang 要求 `[Type] scope: title`，Type 只有 8 个。vLLM 要求每个 commit 带 DCO 签名，超过 500 行先开 RFC。
+10. **同一服务、同一 seed 复跑 bench，第二轮会命中第一轮留下的前缀缓存**。数据量不超过 KV 容量时命中率 98.4%，单条 prefill 从 34.5 ms 降到 6.3 ms。A/B 之间要换 seed、重置缓存或重启服务。
 
-# 第 1 章 · 插件在哪些进程里执行
+# 第 1 章：插件在哪些进程里执行
 
 ![同一个 register() 在 TP=4 的 vLLM 里跑 7 次，在 SGLang 里跑 6 次](assets/20-contrib/fig-01.svg)
 
@@ -65,7 +65,7 @@ SGLang 的对应函数在 `srt/plugins/__init__.py`[[4]](https://github.com/sgl-
 
 直接后果有两条。第一，`register()` 里打的日志会出现 7 次，这是预期行为。看日志前缀的 `(EngineCore pid=…)`、`(Worker_TP1 pid=…)` 就能分清是哪个进程打的，locate.sh 的 `log-proc` 段会按前缀计数。第二，`register()` 必须幂等，并且不能有只该发生一次的副作用，比如写文件、占端口、上报指标。确实只想在某个进程里做的事，要自己判断进程身份。同一个进程里重复注册同名 OOT op 会撞上 [custom_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/custom_op.py) 338 行的 assert，第 4 章会再遇到它。
 
-# 第 2 章 · VLLM_PLUGINS：一个空格的代价
+# 第 2 章 VLLM_PLUGINS：一个空格的代价
 
 ![VLLM_PLUGINS 不 strip：多一个空格，endpoint 插件就静默消失](assets/20-contrib/fig-02.svg)
 
@@ -102,7 +102,7 @@ SGLANG_PLUGINS                    SGLang general 组（装了 zv_demo、other_ho
 
 部署脚本里最容易出这个问题：YAML 列表拼成字符串时用了 `", ".join(...)`，或者 Helm 模板在逗号后面加了空格。general 插件少了一个，服务通常还能起来，只是某个模型或功能缺席；endpoint 插件少了，路由直接 404，日志里也没有报错。排查时先在服务进程里打印 `repr(os.environ["VLLM_PLUGINS"])`，看清楚有没有空格。
 
-# 第 3 章 · 自定义路由：endpoint 插件与 worker extension
+# 第 3 章 自定义路由：endpoint 插件与 worker extension
 
 ![自定义路由要过四道关，挂上之后还有 503、500 两种失败](assets/20-contrib/fig-03.svg)
 
@@ -137,7 +137,7 @@ render server 是只做 tokenize / 渲染、没有引擎的服务形态，`requi
 
 SGLang 没有 endpoint 插件组。要加路由，要么在 hook 里改 FastAPI app，要么在 SGLang 前面再挂一层服务。vLLM 这套机制的价值在于：路由、worker 方法、模型注册都能随一个 pip 包分发，上游升级时不用 rebase 补丁。
 
-# 第 4 章 · 插件出错、平台冲突：谁会把服务带下去
+# 第 4 章 插件出错、平台冲突：谁会把服务带下去
 
 ![vLLM 的插件报错会让服务起不来，SGLang 的插件报错只会让插件静默缺席](assets/20-contrib/fig-04.svg)
 
@@ -183,7 +183,7 @@ vLLM   CPU 机器没装插件                  → UnspecifiedPlatform
 
 SGLang 的平台插件只和平台插件比：没装插件时按 CPU→SAIL→CUDA→NPU→ROCm→XPU→MUSA→MPS 的顺序探测内置平台。装了插件且只有一个认领就用它。多个同时认领时报错，并提示设置 `SGLANG_PLATFORM` 指定。指定的平台没装，或者装了但 activate 返回 None，也直接报错。vLLM 没有对应的“指定平台”变量，`VLLM_TARGET_DEVICE=cpu` 只能短路到 CPU；同一台机器上装了两个会认领的 OOT 平台包，只能卸掉一个，或者让其中一个的 activate 读环境变量决定是否认领。
 
-# 第 5 章 · SGLang 的 hook 与 vLLM 的三条通道
+# 第 5 章：SGLang 的 hook 与 vLLM 的三条通道
 
 ![SGLang 的 hook 像洋葱：REPLACE 在最里层，越晚注册的越先执行](assets/20-contrib/fig-05.svg)
 
@@ -201,7 +201,7 @@ SGLang 的插件除了注册模型，还能对任意函数挂 hook，实现在 `
    REPLACE 先排到最里层（替换原函数，不再调用原函数），其余按注册顺序一层层往外包，最后注册的最先执行
 ```
 
-第一组看出 BEFORE 和 AFTER 也是“层”：h3 最后注册，在最外层，最先执行；h1 最先注册，紧贴原函数，原函数一返回就执行。第二组说明 REPLACE 不受注册顺序影响，timer 先注册，仍然包在 REPLACE 外面，计时照样有效。第三组是三种混用。两个插件都对同一个函数注册 REPLACE 时，后注册的生效，hook_registry.py 119–130 行只打一条 “Multiple REPLACE hooks” 的 warning。这和 vLLM 同名 OOT op 冲突是同一类问题，vLLM 用 assert 拦下，SGLang 放行。REPLACE 还能直接换掉一个类，类级 REPLACE 会先于其他 hook 应用，后面挂在 `类名.方法` 上的 hook 解析到的是替换后的类。
+第一组看出 BEFORE 和 AFTER 也是“层”：h3 最后注册，在最外层，最先执行；h1 最先注册，紧贴原函数，原函数一返回就执行。第二组说明 REPLACE 不受注册顺序影响，timer 先注册，仍然包在 REPLACE 外面，计时照样有效。第三组是三种混用。两个插件都对同一个函数注册 REPLACE 时，后注册的生效，hook_registry.py 119–130 行只打一条 “Multiple REPLACE hooks” 的 warning。这和 vLLM 同名 OOT op 冲突是同一类问题，vLLM 用 assert 拦下，SGLang 放行。REPLACE 还能直接换掉一个类，类级 REPLACE 会先于其他 hook 应用，后面挂在 类名.方法 上的 hook 解析到的是替换后的类。
 
 ## 5.2 vLLM 为什么没有通用 hook
 
@@ -215,7 +215,7 @@ vLLM 把扩展点收窄成三条通道：换模型用 `ModelRegistry.register_mo
 | 加 HTTP 路由 | endpoint 插件，需放行 | hook 或外挂服务 |
 | 在某个函数前后插逻辑 | 无官方入口，monkey patch | hook BEFORE / AFTER / AROUND |
 
-# 第 6 章 · 从现象到源码：日志、参数、commit
+# 第 6 章 从现象到源码：日志、参数、commit
 
 ## 6.1 从一行日志找到源码
 
@@ -239,7 +239,7 @@ bash locate.sh env-src  VLLM_PLUGINS
 
 ## 6.3 从行为变化找到 commit
 
-升级之后某个行为变了，要找是哪个 commit 改的。`git log -S 字符串` 列出这个字符串出现次数发生变化的 commit，适合找某个参数、某句日志是哪次加的、哪次删的；`-G 正则` 按正则匹配 diff 行，适合找函数签名被改过的 commit[[9]](https://git-scm.com/docs/git-log#Documentation/git-log.txt--Sltstringgt)。`git blame` 要带 `-w -C -C`：-w 忽略空白，-C 跟踪跨文件的移动，否则会停在“格式化”或“搬文件”的那个 commit 上。vLLM 用 squash merge，commit 标题末尾带 `(#PR号)`，从 commit 直接跳到 PR 讨论，往往能看到为什么这么改。
+升级之后某个行为变了，要找是哪个 commit 改的。`git log -S 字符串` 列出这个字符串出现次数发生变化的 commit，适合找某个参数、某句日志是哪次加的、哪次删的；`-G 正则` 按正则匹配 diff 行，适合找函数签名被改过的 commit[[9]](https://git-scm.com/docs/git-log#Documentation/git-log.txt--Sltstringgt)。`git blame` 要带 `-w -C -C`：-w 忽略空白，-C 跟踪跨文件的移动，否则会停在“格式化”或“搬文件”的那个 commit 上。vLLM 用 squash merge，commit 标题末尾带 (#PR号)，从 commit 直接跳到 PR 讨论，往往能看到为什么这么改。
 
 ```bash
 bash locate.sh pickaxe        VLLM_PLUGINS
@@ -251,7 +251,7 @@ bash locate.sh ci-steps                                  # 当前分支的改动
 
 最后两段把改动连到测试：先按 import 路径在 `tests/` 里搜谁引用了这个模块，再在 `.buildkite/test_areas/*.yaml` 里搜谁把它列为依赖。这两份结果不一致时，就是第 8 章要讲的“改了文件但相关测试没跑”。
 
-# 第 7 章 · vLLM 的 CI：改一行，跑多少
+# 第 7 章 vLLM 的 CI：改一行，跑多少
 
 ![改一行插件加载器拉起 39 个 GPU step，改一个 .cu 文件拉起全部 154 个](assets/20-contrib/fig-06.svg)
 
@@ -259,7 +259,7 @@ bash locate.sh ci-steps                                  # 当前分支的改动
 
 vLLM 的 Buildkite 流水线由独立仓库 vllm-project/ci-infra 的 pipeline generator 生成[[10]](https://github.com/vllm-project/ci-infra/tree/eb2d628)。测试分配写在 vllm 仓库的 `.buildkite/test_areas/*.yaml`：每个 step 有 label、命令、GPU 类型、卡数、超时，还有一个 `source_file_dependencies` 列表。PR 来了，generator 拿到改动文件列表，逐个 step 判断要不要跑。0d6f92a 的快照里有 36 个 yaml、254 个 step，其中 82 个标了 optional，PR 默认不跑。
 
-判断规则在 buildkite_step.py 1001–1005 行和 1544–1561 行[[11]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/buildkite_step.py)：改动路径等于某个依赖，或者以 `依赖/` 开头，就算命中；依赖前面加 `!` 表示排除，命中排除项的改动不算数。有三条额外规则：yaml 自己被改时，step.py 90–106 行会把 yaml 路径追加进它每个 step 的依赖，改 yaml 等于改了这些 step 的全部依赖。改动命中 `setup.py`、`CMakeLists.txt`、`csrc/` 下的 CUDA 源码、`requirements/cuda.txt` 等文件时触发 run_all（global_config.py 143–170 行）。改动只涉及文档时整条流水线跳过（pipeline_generator.py 486–501 行[[12]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/pipeline_generator.py)）。
+判断规则在 buildkite_step.py 1001–1005 行和 1544–1561 行[[11]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/buildkite_step.py)：改动路径等于某个依赖，或者以 依赖/ 开头，就算命中；依赖前面加 `!` 表示排除，命中排除项的改动不算数。有三条额外规则：yaml 自己被改时，step.py 90–106 行会把 yaml 路径追加进它每个 step 的依赖，改 yaml 等于改了这些 step 的全部依赖。改动命中 `setup.py`、`CMakeLists.txt`、`csrc/` 下的 CUDA 源码、`requirements/cuda.txt` 等文件时触发 run_all（global_config.py 143–170 行）。改动只涉及文档时整条流水线跳过（pipeline_generator.py 486–501 行[[12]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/pipeline_generator.py)）。
 
 ```text
 快照：254 个 step，82 个 optional（PR 默认不跑），21 个 AMD 原生
@@ -311,7 +311,7 @@ setup.py                                    全量
 
 对提 PR 的人来说，这张表有两个用处。第一，同一个功能如果能拆成“只改 Python”和“改 kernel”两个 PR，Python 那个 PR 的 CI 规模小一个量级，评审和重跑都快。第二，在本地先跑 `bash locate.sh ci-steps`，知道会跑哪些 step，CI 挂了能更快判断是不是自己的问题。SGLang 的 PR CI 按 suite 组织，不按路径筛选，第 9 章再讲。
 
-# 第 8 章 · 路径匹配的边缘：漏跑与跳过
+# 第 8 章 路径匹配的边缘：漏跑与跳过
 
 ![少写一个 .py，这个 step 就永远不会因为那个测试文件被触发](assets/20-contrib/fig-07.svg)
 
@@ -353,7 +353,7 @@ distributed-dp-tests-4-gpus           tests/distributed/test_utils            �
 
 vLLM 的贡献指南要求用户可见的改动在同一个 PR 里改文档（README.md 271–287 行）[[13]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/contributing/README.md)，所以“文档 + 一行代码”的 PR 很常见：它按代码改动选 step，上面的表里是 43 个。反过来，单独提一个只改 docs/ 的 PR 不消耗任何 GPU，修文档错别字时不必担心 CI 成本。
 
-# 第 9 章 · SGLang 的 CI：测试文件自己声明 suite 和耗时
+# 第 9 章 SGLang 的 CI：测试文件自己声明 suite 和耗时
 
 ![SGLang 把测试分配写进测试文件，新测试每个 PR 最多 1200 加权秒](assets/20-contrib/fig-08.svg)
 
@@ -397,7 +397,7 @@ test/README.md 115–129 行规定：PR 新增的注册测试，在单个 backen
 
 两种组织方式的取舍：vLLM 把分配集中在 yaml 里，一眼能看到全部 step 和依赖，但新增测试要同时改两个地方，依赖写错就会出现第 8 章的漏跑；SGLang 把分配放进测试文件，新增测试只改一个文件，但每个 PR 都跑整个 suite，不按改动路径筛选，所以要靠 1200 秒的上限控制总量。
 
-# 第 10 章 · PR 规范：标题、签名、AI 署名与 RFC
+# 第 10 章 PR 规范：标题、签名、AI 署名与 RFC
 
 ![同一个改动，vLLM 只查“方括号 + 空格”，SGLang 要求 (Type) scope: title](assets/20-contrib/fig-09.svg)
 
@@ -450,7 +450,7 @@ vLLM 要求每个 commit 都有 `Signed-off-by:`，即 DCO 签名（README.md 19
 
 vLLM 的 PR 触发 CI 要先打 `ready` 标签，或者由有权限的人评论 `/ci run`；失败了评论 `/ci retry`，只跑 AMD 用 `/amd-ci run`（README.md 345–365 行）[[13]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/contributing/README.md)。SGLang 新 PR 第一次跑用 `/tag-and-rerun-ci`，因为只加 `run-ci` 标签不会在当前 commit 上触发；作者本人可以用 `/rerun-failed-ci` 重跑失败的 workflow，`/rerun-test -c` 只重跑本 PR 新增或改动的测试文件。
 
-# 第 11 章 · 基准 A/B：第二轮为什么快得离谱
+# 第 11 章 基准 A/B：第二轮为什么快得离谱
 
 ![同一服务、同一 seed 复跑 bench，数据量没超过 KV 容量时第二轮几乎全命中缓存](assets/20-contrib/fig-10.svg)
 
@@ -471,7 +471,7 @@ KV 容量 24957 块 = 399312 token；一轮 prompt + 输出共 1152000 token
    单条 prefill：冷 34.5 ms，命中 1008 token 后只算 16 个 6.3 ms
 ```
 
-模拟器沿用 06 章 Qwen3-8B 在 H100 上的 KV 容量，24957 块，约 39.9 万 token，前缀缓存按 LRU 淘汰。300 条 1024 token 的 prompt 加上输出，约为 0.87 倍容量，第二轮命中 98.4%，剩下的是每条 prompt 最后不满一块的那 16 个 token。400 条时超过容量，LRU 在第一轮里就把开头的块淘汰了，第二轮按同样的顺序访问，每次都在找刚被淘汰的块，命中率掉到 0。这是 LRU 在循环访问模式下的典型表现。命中时单条 prefill 只算 16 个 token，耗时从 34.5 ms 降到 6.3 ms，TTFT 的差距会直接写进 A/B 结果。
+模拟器沿用 06 章 Qwen3-8B 在 H100 上的 KV 容量，24957 块，约 399k token，前缀缓存按 LRU 淘汰。300 条 1024 token 的 prompt 加上输出，约为 0.87 倍容量，第二轮命中 98.4%，剩下的是每条 prompt 最后不满一块的那 16 个 token。400 条时超过容量，LRU 在第一轮里就把开头的块淘汰了，第二轮按同样的顺序访问，每次都在找刚被淘汰的块，命中率掉到 0。这是 LRU 在循环访问模式下的典型表现。命中时单条 prefill 只算 16 个 token，耗时从 34.5 ms 降到 6.3 ms，TTFT 的差距会直接写进 A/B 结果。
 
 ## 11.2 三种办法
 
@@ -490,7 +490,7 @@ done
 
 实际做 A/B 时，base 和 patch 是两份代码，中间必然要重启，所以上面的循环只是示意怎么重置缓存。更常见的错误是 patch 那一轮跑了两遍，取了第二遍的数字。PR 描述里要写清楚模型、GPU、并发、输入输出长度、seed，以及是否重置了缓存；有条件时每组跑 3 次取中位数。
 
-# 第 12 章 · 动手
+# 第 12 章：动手
 
 ## 12.1 离线
 
@@ -549,7 +549,7 @@ bash locate.sh ci-steps         # 这次改动会触发哪些 Buildkite step
 > - 提 PR 前用 ci_select.py 看会触发哪些 step；Python 和 kernel 改动尽量拆开。
 > - yaml 依赖写完整文件名或目录名，少写 .py 就永远不命中。
 > - SGLang 新测试：`register_*_ci` 参数用字面量，带 main 入口，est_time × 卡数 ≤ 1200。
-> - 标题：vLLM `[Tag] 描述`，SGLang `[Type] scope: title`；vLLM 每个 commit `git commit -s`，AI 辅助要写明。
+> - 标题：vLLM [Tag] 描述，SGLang `[Type] scope: title`；vLLM 每个 commit `git commit -s`，AI 辅助要写明。
 > - 非 kernel / data / config / test 超过 500 行先开 RFC；用户可见的改动在同一个 PR 里改文档。
 > - bench A/B 之间重启、重置前缀缓存或换 seed；写清模型、GPU、并发、长度和 seed。
 
