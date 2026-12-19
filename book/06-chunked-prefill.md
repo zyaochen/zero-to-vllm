@@ -6,9 +6,9 @@
 >
 > **代码**：[06-chunked-prefill](../06-chunked-prefill)。sim_chunked.py 只依赖标准库，把 vLLM V1 默认、vLLM 关 chunked、SGLang 默认、SGLang mixed-chunk 四种调度按源码逻辑复刻，用 H100 屋顶线估每步耗时，同步和异步两种时间模型都能跑；trace_chunked.md 是相关代码的逐行对照表。文中的步号、毫秒数和吞吐都来自这个脚本，只用来比较相对快慢。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## 分块预填充需双模型分别测
+### 分块预填充需双模型分别测
 
 对 dense、moe 分别扫描 max_num_batched_tokens，在相同长度和到达率下记录 TTFT、请求内 ITL 与状态占用。GDN prefill 和 decode kernel 不同，不能从纯注意力模型的 chunk 曲线推定其最优预算。
 
@@ -23,7 +23,7 @@
 5. **SGLang 默认 prefill 优先、decode 让路**。同样切成 8192，它的 prefill batch 一个 decode 都不带，四段连跑 1.48 s。混合负载下它的 ITL p99 只有 40 ms，max 却到 1.95 s。开 `--enable-mixed-chunk` 后与 vLLM 行为一致。
 6. **异步调度把 CPU 那几毫秒藏起来**。V1 默认开异步，batch 队列深度 2：GPU 跑第 N 步时 CPU 已经在排第 N+1 步。模拟里同步改异步，ITL p50 从 7.5 ms 降到 6.4 ms，纯 decode 场景提速 1.14–1.25×。
 
-# 第 1 章：一条 32k prompt，三种切法
+## 第 1 章：一条 32k prompt，三种切法
 
 ![同一条 32k prompt，三种调度把 decode 停顿切成了三种形状](assets/06-chunked-prefill/fig-01.svg)
 
@@ -61,7 +61,7 @@ $ python3 sim_chunked.py --scenario long --mode sglang
 
 > 💡 SGLang 的做法也有它的道理。prefill 优先让新请求更快拿到首 token，对离线批处理和“首 token 敏感、流式不敏感”的场景是合理的取舍；它也提供了 `--enable-mixed-chunk` 改成和 vLLM 一样的行为。第 6 章会看到，在混合负载下这两种策略的 p99 和 max 会给出相反的结论。
 
-# 第 2 章：decode 免费搭车的底层原理
+## 第 2 章：decode 免费搭车的底层原理
 
 ![decode 搭便车几乎免费：64 个 decode 拼进 8192 的 chunk，前向时间不变](assets/06-chunked-prefill/fig-02.svg)
 
@@ -92,11 +92,11 @@ vLLM V1 的调度器就是 stall-free 的直接实现：running 循环在 waitin
 
 > 💡 “免费”是有条件的：总 token 数不变时时间不变，但 decode 占掉了预算里的位置。预算 512、running 里有 300 条 decode 时，每步只剩 212 个 token 给 prompt，长 prompt 的 TTFT 被拉得很长；decode 数接近预算时 prefill 几乎饿死。这是 config/scheduler.py:332–337 要求预算 ≥ `max_num_seqs` 的原因，也是大并发服务不能把预算设得太小的原因。屋顶线的形状随模型和显卡变：MoE 模型激活参数小、权重读取却不少，平坦段更长；换模型时先用 VLLM-02 的方法估一下再谈预算。
 
-# 第 3 章：调度器里切块的那几行
+## 第 3 章：调度器里切块的那几行
 
 VLLM-05 已经把 `schedule()` 整个走过一遍，这里只看和切块有关的分支。打开 [scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/sched/scheduler.py)。
 
-## 3.1 阈值：一条长 prompt 每步最多拿多少
+### 3.1 阈值：一条长 prompt 每步最多拿多少
 
 ```python
 # scheduler.py:753-769
@@ -115,7 +115,7 @@ if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
 
 `long_prefill_token_threshold` 默认 0，表示不限（[scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/scheduler.py) 79 行）。设了以后，只有合格请求多于 1 条才生效：只有一条请求时没人会被饿着，让它用满预算。打开 `long_prefill_token_threshold_adaptive`（86 行，默认 False）后，阈值不低于预算除以请求数，避免请求多时把每条切得太碎。
 
-## 3.2 running 循环：未切完的 chunk 也在这里
+### 3.2 running 循环：未切完的 chunk 也在这里
 
 ```python
 # scheduler.py:822-848
@@ -139,7 +139,7 @@ num_new_tokens = min(
 
 running 队列是按到达顺序排的，长 prompt 进来得晚，排在 decode 后面；但如果同时有两条长 prompt 在切，先来的那条会把剩余预算吃光，后来的那条这一步一个 token 都拿不到。这就是阈值要解决的问题：设 `--long-prefill-token-threshold 2048`，每条每步最多 2048，预算 8192 可以同时推进四条。
 
-## 3.3 waiting 循环：开与关的分叉
+### 3.3 waiting 循环：开与关的分叉
 
 ```python
 # scheduler.py:1306, 1332-1346
@@ -161,7 +161,7 @@ num_new_tokens = min(num_new_tokens, request_token_budget)
 
 `num_computed_tokens` 在这之前已经加上了前缀缓存命中的部分（VLLM-08 细讲），所以命中 30k 前缀的 32k prompt 只剩 2k 要算。关掉 chunked 时，整条放不下剩余预算就 `break`，后面的 waiting 请求这一步都不看了，也就是严格 FCFS，不会让短请求插队。开着时直接截断成剩余预算。
 
-## 3.4 本步排完：is_prefill_chunk
+### 3.4 本步排完：is_prefill_chunk
 
 ```python
 # scheduler.py:1863-1865，_update_after_schedule
@@ -172,7 +172,7 @@ request.is_prefill_chunk = request.num_computed_tokens < (
 
 这里的 `num_computed_tokens` 已经加上了本步要算的量。加完还没追上，说明这一步只算了 prompt 的中间一段，下一步还要接着切。这个标记有三个用处：异步调度不给它记输出占位符（中间段不产出 token，见第 9 章）。worker 侧把它采出的 token 丢掉（第 7 章）。以及下面的 prefill 节拍判断。
 
-## 3.5 prefill 节拍：prefill_schedule_interval
+### 3.5 prefill 节拍：prefill_schedule_interval
 
 ```python
 # scheduler.py:771-791（节选）
@@ -191,7 +191,7 @@ if (
 
 完整的逐行对照见代码目录里的 trace_chunked.md。
 
-# 第 4 章 预算是一根杠杆：TTFT 换 ITL
+## 第 4 章 预算是一根杠杆：TTFT 换 ITL
 
 ![预算是一根杠杆：一头是长请求的 TTFT，另一头是陪跑 decode 的最长停顿](assets/06-chunked-prefill/fig-03.svg)
 
@@ -211,7 +211,7 @@ if (
 
 16384 那一行的 p99 只有 19.3 ms，比 512 还低。数字没有写错：预算 16384 时 32k 只切两段，64 条短请求一共 400 步里只有两步被打断，落不进 p99；但被打断的那两步停得很久，最长一次 860 ms。p99 和 max 的这种背离第 6 章专门讲。
 
-## 4.1 不动总预算，只限单条
+### 4.1 不动总预算，只限单条
 
 ```text
 $ python3 sim_chunked.py --scenario long --threshold 2048
@@ -222,7 +222,7 @@ $ python3 sim_chunked.py --scenario long --threshold 2048
 
 > 💡 预算和 CUDA Graph 有耦合。V1 的 cudagraph 捕获尺寸上限默认跟着预算走（VLLM-09），把预算从 8192 调到 32768 会让捕获列表变长、启动变慢、显存多占一点。另一个约束：预算必须 ≥ `max_num_seqs`（config/scheduler.py:332–337），否则每条 decode 分不到 1 个 token。
 
-# 第 5 章 离线吞吐：默认预算按显卡分档的依据
+## 第 5 章 离线吞吐：默认预算按显卡分档的依据
 
 ![离线吞吐不是预算越大越好：2000 条同时到达，峰值在 2048](assets/06-chunked-prefill/fig-04.svg)
 
@@ -242,7 +242,7 @@ $ python3 sim_chunked.py --scenario long --threshold 2048
 
 预算 2048 时，prefill 被摊得更开，几乎每一步都有 prompt 片段垫底、decode 搭车，访存区的步数少得多。这正是 SARATHI 的论证：piggyback 的收益来自让每一步都有足够的算力型工作去摊薄权重读取[[3]](https://arxiv.org/abs/2308.16369)。
 
-## 5.1 默认分档的规则
+### 5.1 默认分档的规则
 
 ```python
 # vllm/engine/arg_utils.py:2976-3011（意译）
@@ -262,7 +262,7 @@ else:                                  # A100、L40S、消费卡...
 
 > 💡 burst 场景里 SGLang 默认低 6–12%：它的 prefill batch 不带 decode，预算 2048 时总步数 4,700，vLLM 只要 2,766，多出来的每一步都是一次完整的权重读取。代价换来的是 TTFT：SGLang prefill 优先，新请求更早拿到首 token。不过在 2000 条同时到达的场景下，排队时间压倒一切，模拟里预算 2048 时 TTFT p50 反而是 vLLM 75.0 s、SGLang 88.2 s。
 
-# 第 6 章：p99 和 max 给出相反的结论
+## 第 6 章：p99 和 max 给出相反的结论
 
 ![ITL p99 和 ITL max 可以朝相反方向走：只看 p99 会以为 SGLang 默认更稳](assets/06-chunked-prefill/fig-05.svg)
 
@@ -288,13 +288,13 @@ SGLang mixed-chunk 的数字和 vLLM 完全一样，省略。看预算 8192 那�
 
 DistServe 的论证从另一个角度说明了同一件事：只要 prefill 和 decode 共享一块 GPU，两者就会互相干扰，调度能做的只是选择干扰的形状。要完全消掉，得把它们放到不同的 GPU 上[[9]](https://arxiv.org/abs/2401.09670)。这是 VLLM-15 PD 分离的出发点。
 
-# 第 7 章 Worker 侧：重排、分段和丢弃
+## 第 7 章 Worker 侧：重排、分段和丢弃
 
 ![一个 batch 里混着 decode 和 prompt 片段：先按 token 数重排，注意力后端再分两段算](assets/06-chunked-prefill/fig-06.svg)
 
 调度器交给 worker 的是一张“每条请求本步算多少 token”的表。在 worker 里，这张表变成一个扁平的 token 序列，所有请求的 token 首尾相接，线性层不关心谁是谁，一次 GEMM 算完。麻烦在注意力：decode token 的 query 长度是 1，适合 FlashDecoding 式的 kernel；prompt 片段的 query 长度是几千，适合 FlashAttention 式的 kernel。混在一个 batch 里，要先分开。
 
-## 7.1 四个区
+### 7.1 四个区
 
 [utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backends/utils.py) 955 行的 `reorder_batch_to_split_decodes_and_prefills` 按每条请求本步的 token 数，把 batch 原地重排成四段：
 
@@ -307,7 +307,7 @@ DistServe 的论证从另一个角度说明了同一件事：只要 prefill 和 
 
 阈值是 `reorder_batch_threshold`，由注意力后端声明：纯 decode kernel 只吃 query 长度 1 的后端设 1，支持投机解码的设成 1 + 草稿数。853 行的 `split_decodes_and_prefills` 找到分界点，返回 decode 区的请求数和 token 数，后端拿这两个数去分别调 decode kernel 和 prefill kernel。SGLang 不按请求分区，而是给整批打 `forward_mode`：EXTEND、DECODE，或 mixed-chunk 时的 MIXED[[10]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py)。
 
-## 7.2 中间段照样采样，然后丢掉
+### 7.2 中间段照样采样，然后丢掉
 
 ```python
 # gpu_model_runner.py:2062
@@ -322,7 +322,7 @@ logits_indices = query_start_loc[1:] - 1
 
 > 💡 有一个容易踩的坑：自己写 logits processor 或者在采样里做统计（比如记录每步熵）时，中间段也会被调用到，拿到的是“prompt 中间位置的下一 token 分布”。按请求做状态累积的代码要先检查这个请求本步是不是真的产出了 token。
 
-# 第 8 章 SGLang：prefill batch 与 mixed-chunk
+## 第 8 章 SGLang：prefill batch 与 mixed-chunk
 
 ![SGLang 默认 prefill batch 优先、decode 让路；mixed-chunk 才把 decode 拼进去](assets/06-chunked-prefill/fig-07.svg)
 
@@ -342,7 +342,7 @@ else:
 
 组 prefill batch 的是 `PrefillAdder`（schedule_policy.py:617），它记两本账：`rem_chunk_tokens` 是本步还能塞多少 prompt token，初值 `chunked_prefill_size`；`rem_total_tokens` 是空闲 KV 扣掉 running 请求的预留（VLLM-05 第 6 章）[[11]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_policy.py)。一条 prompt 放不下 `rem_chunk_tokens` 就切，切出来的这条记为 `chunked_req`；下一轮 `add_chunked_req`（1150）先把它续上。同一时刻只有一条请求在切块，这和 vLLM 可以同时推进多条长 prompt 不同。
 
-## 8.1 mixed-chunk
+### 8.1 mixed-chunk
 
 ```python
 # scheduler.py:1379-1381
@@ -365,13 +365,13 @@ if self.is_mixed_chunk and not self.running_batch.is_empty() and not new_batch.i
 
 > 💡 SGLang 也有对应 `prefill_schedule_interval` 的旋钮：`_should_defer_prefill`（scheduler.py:1403）读 `prefill_decode_interval`，默认 None。两边都是近期加入，用来在 decode 连续性和 prefill 积压之间再调一档。
 
-# 第 9 章 异步调度：把 CPU 藏到 GPU 后面
+## 第 9 章 异步调度：把 CPU 藏到 GPU 后面
 
 ![异步调度把每步 1–5 ms 的 CPU 开销藏到 GPU 后面：batch 队列深度 2](assets/06-chunked-prefill/fig-08.svg)
 
 前面八章都在讨论 GPU 上一步装什么。还有一笔开销不在 GPU 上：每一步，CPU 要跑一遍 `schedule()`、准备输入张量、处理上一步的输出（detokenize、停止条件、更新状态）。vLLM v0.6.0 的性能博客给过一组测量：Llama 3 8B 在单张 H100 上，API server 占 33% 的时间，调度占 29%，GPU 实际在算的只有 38%[[12]](https://vllm.ai/blog/2024-09-05-perf-update)。当时的修法是拆进程、异步处理输出、multi-step 调度（一次调度跑多步），合计吞吐提升 2.7×，其中 multi-step 贡献 28%。V1 把 EngineCore 放到独立进程，再加上异步调度，multi-step 就不需要了[[13]](https://vllm.ai/blog/2025-01-27-v1-alpha-release)。
 
-## 9.1 同步：step()
+### 9.1 同步：step()
 
 ```python
 # vllm/v1/engine/core.py:674，同步路径（简化）
@@ -383,7 +383,7 @@ outputs = self.scheduler.update_from_output(scheduler_output, model_output)
 
 CPU 和 GPU 串行：GPU 跑完第 N 步，CPU 处理输出、排第 N+1 步，这段时间 GPU 闲着。一步的墙钟时间是 CPU + GPU。
 
-## 9.2 异步：step_with_batch_queue()
+### 9.2 异步：step_with_batch_queue()
 
 ```python
 # core.py:715-800（简化）
@@ -406,7 +406,7 @@ engine_core_outputs = self.scheduler.update_from_output(scheduler_output, model_
 
 `async_scheduling` 默认 None，由 vllm.py:1701–1735 判断：pooling 模型、不支持的 executor 后端等情况下关掉，其他情况默认开。启动日志里能看到最终的取值。
 
-## 9.3 收益有多大
+### 9.3 收益有多大
 
 | batch | GPU/步 | CPU/步 | 同步/步 | 异步/步 | 异步提速 |
 |-|-|-|-|-|-|
@@ -421,13 +421,13 @@ SGLang 的对应物是 `event_loop_overlap`（scheduler.py:2064），默认开�
 
 > 💡 异步调度和结构化输出有交互：如果下一步的 grammar bitmask 依赖上一步采样出的 token，sample 就得等。core.py 里 `pending_structured_output_tokens` 那个分支会把采样推迟到处理完上一步输出之后（`deferred_scheduler_output`），这一步实际上退化回同步。结构化输出比例高的服务，异步收益会打折，VLLM-16 再细讲。
 
-# 第 10 章：演化、旋钮与动手
+## 第 10 章：演化、旋钮与动手
 
 ![从“一步一种请求”到“一步一个 token 预算”：五个旋钮管住一步装多少](assets/06-chunked-prefill/fig-09.svg)
 
 回头看这条线。Orca 提出 iteration-level 调度，batch 每步重组，请求可以随时加入和离开，但一条 prompt 的 prefill 必须一步做完[[15]](https://www.usenix.org/conference/osdi22/presentation/yu)。vLLM 早期（V0）继承了这个做法，并且 prefill 和 decode 分步跑：有新 prompt 就先跑一步纯 prefill，长 prompt 来了全批等它。SARATHI 把 prompt 切成 chunk、让 decode 搭车，从吞吐角度论证了混合 batch 的价值。Sarathi-Serve 加上 decode 先排，从延迟角度论证。DeepSpeed-FastGen 的 Dynamic SplitFuse 是同期的工业实现。vLLM V0 后期以可选项的形式加入 chunked prefill，V1 把它变成默认，并且把“prefill / decode 两种步”这个概念整个删掉，只剩一个 token 预算[[13]](https://vllm.ai/blog/2025-01-27-v1-alpha-release)。V1 发布之后，调度这条线的改动主要在“预算怎么分”：长 prompt 阈值、自适应阈值、prefill 节拍、DP 下的 prefill 对齐。
 
-## 10.1 旋钮总表
+### 10.1 旋钮总表
 
 | 参数 | 默认 | 调大或打开 | 调小或关闭 |
 |-|-|-|-|
@@ -440,7 +440,7 @@ SGLang 的对应物是 `event_loop_overlap`（scheduler.py:2064），默认开�
 
 SGLang 一侧对应的是 `--chunked-prefill-size`（H100 默认 8192，设 -1 关闭）、`--max-prefill-tokens`（单个 prefill batch 的 token 上限，默认 16384）、`--enable-mixed-chunk`（默认关）、`--disable-overlap-schedule`。
 
-## 10.2 跑模拟
+### 10.2 跑模拟
 
 ```bash
 cd zero-to-vllm/06-chunked-prefill
@@ -456,7 +456,7 @@ python3 sim_chunked.py --scenario cpu
 
 每改一个参数先猜结果再运行。可以试着把 `GEMM_HALF` 从 192 改成 512（模拟算力更强、拐点更靠右的卡），看 burst 场景的峰值往哪边移；或者把 burst 的长 prompt 比例从 15% 改成 50%，看 2048 还是不是最优。
 
-## 10.3 在真实服务上扫预算
+### 10.3 在真实服务上扫预算
 
 ```bash
 # 在 06-chunked-prefill 目录执行。每次只运行一个预算点，服务前台启动
@@ -474,7 +474,7 @@ vllm bench serve --model "$MODEL" --dataset-name random \
 
 SGLang 对照组：`python -m sglang.launch_server --model-path Qwen/Qwen3-8B --chunked-prefill-size 8192` 跑一次，再加 `--enable-mixed-chunk` 跑一次，压测命令换成 `python -m sglang.bench_serving --backend sglang`，参数对齐。重点看 ITL 的 p99 和 max 在两次之间怎么变化：按第 6 章的分析，打开 mixed-chunk 后 p99 会升、max 会大幅下降。如果想单独看一条长 prompt 的影响，用一个脚本保持 64 路流式并发，再在中途发一条 32k 的请求，把每条流的 token 时间戳画出来，就是第 1 章那张图的真机版。
 
-## 10.4 读源码的顺序
+### 10.4 读源码的顺序
 
 按顺序依次读 scheduler.py 747–791（三种 defer 和阈值）、822–848（running 侧切块）、1306–1346（waiting 侧切块和关 chunked 的 break）与 1863（`is_prefill_chunk`），再看 async_scheduler.py 全文、core.py 674 和 715–800、gpu_model_runner.py 2062 与 2195，最后看 attention/backends/utils.py 853 与 955。配置在 config/scheduler.py 和 engine/arg_utils.py 2976 起。SGLang 读 scheduler.py 3954–4070 和 4441–4470，以及 schedule_policy.py 的 `PrefillAdder.add_chunked_req`。
 
@@ -490,7 +490,7 @@ SGLang 对照组：`python -m sglang.launch_server --model-path Qwen/Qwen3-8B --
 
 这两篇一直把 KV cache 当成一个“够不够”的数：调度器问一句能不能分到块，能就排，不能就抢占。块从哪来、块表怎么组织、释放的块怎么回到池子里、为什么一个 block 是 16 个 token，都还没讲。VLLM-07 打开 KVCacheManager 和 BlockPool，从 PagedAttention 论文讲到 V1 的块分配代码。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
 

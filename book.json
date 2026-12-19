@@ -1,0 +1,13 @@
+{
+  "title": "从 0 开始 vLLM",
+  "repo": "zero-to-vllm",
+  "github_user": "zyaochen",
+  "author": "陈子瑶",
+  "description": "按章拆 vLLM：显存账本、调度与抢占、Paged KV、前缀缓存、PD 分离、LoRA 与部署实战",
+  "prefix": "VLLM",
+  "index_stage": "索引",
+  "stages": ["上手", "原理", "规模", "生产", "前沿", "实战", "专题"],
+  "min_cjk": 6000,
+  "banned_phrases": [],
+  "require_colab": true
+}

@@ -8,9 +8,9 @@
 >
 > **代码**：配套代码集中在 [zero-to-vllm](../README.md)，每章一个目录。CPU 上能跑的模拟器和需要 GPU 的脚本分开存放，没有 GPU 也能做完 L2 的大部分练习。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## 通用案例的双模型基线
+### 通用案例的双模型基线
 
 通用 GPU 练习改用 MODEL_PROFILE=dense 或 moe，分别对应 Qwen3.8-27B 与 Qwen3.5-35B-A3B。两者都用 GDN 加全注意力；稠密与 MoE 指 FFN，和注意力类型是两个维度。先读 VLLM-02 的分项账本，再用 VLLM-01 启动、VLLM-03 压测。
 
@@ -32,9 +32,9 @@ MODEL_PROFILE=moe TP=2 bash 01-first-server/serve.sh
 
 ![先跑通再读内核：四层路线，每层交一个能核对的产物](assets/00-index/fig-01.svg)
 
-# 第 1 章：全系列组织结构
+## 第 1 章：全系列组织结构
 
-## 1.1 四级路线
+### 1.1 四级路线
 
 二十六章分成四级，每一级有明确的出口能力，前一级的练习是后一级的输入。章节划分参考了 zero-to-sglang 的四段式（概念、手写 mini 引擎、真实引擎前沿、部署与贡献）[[15]](https://github.com/datawhalechina/zero-to-sglang)，但不照搬：vLLM 的核心抽象是“块”和“token 预算”，所以 L2 按块的生命周期排，从分配、命中、驱逐一路读到 kernel 怎么消费块表。手写引擎的部分换成对照 nano-vllm 和主干源码的 CPU 模拟器。
 
@@ -43,7 +43,7 @@ MODEL_PROFILE=moe TP=2 bash 01-first-server/serve.sh
 - **L3 规模化（三到四周，11 至 16）**：多卡并行、量化、投机解码、KV 卸载与连接器、PD 分离、结构化输出与多 LoRA。每章回答同一个问题：这项技术在什么负载下值得开，代价落在哪里。
 - **L4 生产与贡献（持续，17 至 27）**：调参手册、可观测与 profiling、集群路由与 RL、读源码与提 PR，两篇前沿（一个月主干复盘、DeepSeek 开源对 vLLM 的影响），以及四篇部署实战：DeepSeek-V4.1-Flash、Qwen3-32B、Qwen3.8-27B 与 Qwen4-35B-A3B（30 层 GDN + 10 层 QSA + 原生 NVFP4 KV + 20B n-gram 主机卸载）；另有一篇专题讲 embedding 与 rerank 这类只有 prefill 的服务怎么配。这一级没有终点，章节随上游版本更新。
 
-## 1.2 章节落在架构上的位置
+### 1.2 章节落在架构上的位置
 
 V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/latest/design/arch_overview/)。API server 进程负责 HTTP、分词和多模态输入处理，也负责把 token 流反分词成文本；EngineCore 进程跑一个忙循环，里面是 Scheduler 和 KV cache 管理；GPU worker 每卡一个，加载权重、跑前向。API server 和 EngineCore 之间走 ZMQ，EngineCore 给 worker 广播调度结果走共享内存消息队列。开了 DP 还会多一个 DP Coordinator。进程数可以直接算：`-tp 4` 是 1 + 1 + 4 = 6 个进程，`-tp 2 -dp 4` 是 4 个 API server、4 个 EngineCore、8 个 worker 加 1 个 coordinator，共 17 个。
 
@@ -51,7 +51,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 
 图里括号中的数字是对应章节。EngineCore 是全系列的重心，05 至 08 章都在拆它：调度循环、token 预算、块分配和前缀缓存。worker 一侧是 09 和 10 章，L3 的大部分技术最终也落在 worker 上执行。和 SGLang 最大的结构差异在于反分词的位置：SGLang 单独起一个 DetokenizerManager 进程[[17]](https://arxiv.org/abs/2312.07104)[[18]](https://github.com/sgl-project/sglang)，vLLM 把它放回 API server 进程，用 OutputProcessor 在 asyncio 循环里做，所以 vLLM 少一次进程边界，代价是 API server 的 CPU 更容易成为瓶颈，这也是高并发下要加 `--api-server-count` 的原因。
 
-## 1.3 和 SGLang 对照着读
+### 1.3 和 SGLang 对照着读
 
 两个引擎解决同一组问题，取舍不同。下表是贯穿全系列的对照轴，每章的“原理”部分都会回到其中一行。
 
@@ -68,7 +68,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 
 我们做对照不为排快慢。两边的基准数字都绑定负载和版本，换一个模型、换一组输入输出长度，结论就会变。对照能帮我们判断一个现象是负载本身的性质，还是某个引擎实现上的取舍。
 
-## 1.4 每章的固定结构
+### 1.4 每章的固定结构
 
 每章按同一套骨架写，方便横向对照和日后增补：
 
@@ -79,7 +79,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 5. **调参与误区**：相关启动参数、默认值、什么时候改，以及常见的错误理解。
 6. **上线前核对清单**：能直接抄进部署 checklist 的条目。
 
-## 1.5 版本基线
+### 1.5 版本基线
 
 源码以 vllm-project/vllm 主干提交 [0d6f92a](https://github.com/vllm-project/vllm/tree/0d6f92ae7c83f1d338d1b6a742ebcd79ab0fc2bb)（2026 年 10 月 29 日）为准，发行版对照 v0.32.0（2026 年 10 月 18 日）[[19]](https://github.com/vllm-project/vllm/releases/tag/v0.32.0)。几个和旧教程不一致的地方要先知道：
 
@@ -95,11 +95,11 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 
 > 💡 **常见误区**：拿 2024 年的 vLLM 源码解析对照主干读。V1 重写后目录、类名几乎全换，调度器也不再分 prefill 和 decode 两个阶段，旧文章里的流程图大多已经不成立。读源码以类名和函数名为锚点，用 grep 定位，不按旧文章里的行号找。
 
-# 第 2 章：二十七章清单
+## 第 2 章：二十七章清单
 
 下面四张表是系列的完整目录。源码列只写文件名，链接固定到提交 0d6f92a 的完整路径；练习列是配套仓库里的目录名。第一列的章节名直接链到对应文档。
 
-## 2.1 L1 跑起来
+### 2.1 L1 跑起来
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |-|-|-|-|-|
@@ -107,7 +107,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 | [VLLM-02｜上手｜推理账本：gpu_memory_utilization、KV 容量与 Roofline](./02-ledger.md) | 权重、KV、激活、CUDA Graph 各占多少显存；0.92 的显存比例怎么一步步变成 GPU KV cache size；decode 为什么受显存带宽限制 | [gpu_worker.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py)，[kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py)，[cache.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/cache.py) | [[6]](https://arxiv.org/abs/2402.16363)[[1]](https://arxiv.org/abs/2309.06180)[[23]](https://arxiv.org/abs/2305.13245)[[24]](https://arxiv.org/abs/2405.04434)[[25]](https://docs.vllm.ai/en/latest/configuration/conserving_memory/) | [02-ledger](../02-ledger) |
 | [VLLM-03｜上手｜指标与压测：vllm bench serve、TTFT、TPOT 与 goodput](./03-bench.md) | TTFT、TPOT、ITL、goodput 怎么定义和测量；vllm bench serve 的负载怎么设计；/metrics 里先看哪几条 | [serve.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/benchmarks/serve.py)，[loggers.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/loggers.py) | [[12]](https://docs.vllm.ai/en/latest/benchmarking/cli/)[[10]](https://arxiv.org/abs/2401.09670)[[26]](https://docs.vllm.ai/en/latest/usage/metrics/) | [03-bench](../03-bench) |
 
-## 2.2 L2 读懂内核
+### 2.2 L2 读懂内核
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |-|-|-|-|-|
@@ -119,7 +119,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 | [VLLM-09｜原理｜Model Runner、torch.compile 与 CUDA Graph](./09-model-runner.md) | 输入准备的 CPU 开销有多大；MRV1 与 MRV2 差在哪；FULL 与 PIECEWISE 两种 CUDA Graph 怎么分工；torch.compile 在 vLLM 里改了什么 | [model_runner.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/model_runner.py)，[gpu_model_runner.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_model_runner.py)，[backends.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/compilation/backends.py)，[cudagraph_dispatcher.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/cudagraph_dispatcher.py) | [[20]](https://docs.vllm.ai/en/latest/design/model_runner_v2/)[[5]](https://vllm.ai/blog/2026-03-24-mrv2)[[39]](https://vllm.ai/blog/2025-08-20-torch-compile)[[40]](https://docs.vllm.ai/en/latest/design/cuda_graphs/) | [09-model-runner](../09-model-runner) |
 | [VLLM-10｜原理｜注意力后端：FlashAttention、FlashInfer、Triton 与 MLA](./10-attention-backend.md) | 各后端适合什么硬件和模型、默认怎么选中；元数据构建器做什么；后端和 CUDA Graph 模式的兼容关系 | [flash_attn.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backends/flash_attn.py)，[flashinfer.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backends/flashinfer.py)，[triton_attn.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backends/triton_attn.py)，[cuda.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/platforms/cuda.py) | [[41]](https://docs.vllm.ai/en/latest/design/attention_backends/)[[42]](https://arxiv.org/abs/2307.08691)[[43]](https://arxiv.org/abs/2407.08608)[[44]](https://arxiv.org/abs/2501.01005)[[45]](https://vllm.ai/blog/2026-03-04-vllm-triton-backend-deep-dive) | [10-attention-backend](../10-attention-backend) |
 
-## 2.3 L3 规模化
+### 2.3 L3 规模化
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |-|-|-|-|-|
@@ -130,7 +130,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 | [VLLM-15｜规模｜PD 分离：NIXL、KV 传输与 P/D 感知路由](./15-pd-disagg.md) | prefill 和 decode 拆开的收益和代价；NIXL connector 的 pull 与 push 两种模式；路由器怎么配合；什么规模才值得拆 | [nixl/](https://github.com/vllm-project/vllm/tree/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/)，[mooncake/](https://github.com/vllm-project/vllm/tree/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/) | [[10]](https://arxiv.org/abs/2401.09670)[[71]](https://arxiv.org/abs/2311.18677)[[67]](https://arxiv.org/abs/2407.00079)[[72]](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)[[73]](https://vllm.ai/blog/2026-10-14-nixl-push-connector)[[74]](https://docs.vllm.ai/en/latest/features/disagg_prefill/) | [15-pd-disagg](../15-pd-disagg) |
 | [VLLM-16｜规模｜结构化输出与多 LoRA](./16-structured-lora.md) | xgrammar、guidance 等后端怎么生成 token mask，mask 计算怎么和前向重叠；多个 LoRA 怎么在一个 batch 里算、显存怎么算 | [\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/__init__.py)，[backend_xgrammar.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_xgrammar.py)，[model_manager.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/model_manager.py)，[punica_wrapper/](https://github.com/vllm-project/vllm/tree/0d6f92a/vllm/lora/punica_wrapper/) | [[75]](https://arxiv.org/abs/2411.15100)[[76]](https://arxiv.org/abs/2307.09702)[[77]](https://vllm.ai/blog/2025-01-14-struct-decode-intro)[[78]](https://arxiv.org/abs/2310.18547)[[79]](https://arxiv.org/abs/2311.03285)[[80]](https://docs.vllm.ai/en/latest/features/lora/) | [16-structured-lora](../16-structured-lora) |
 
-## 2.4 L4 生产与贡献
+### 2.4 L4 生产与贡献
 
 | 章节 | 回答的问题 | 主要源码 | 论文与实践依据 | 练习 |
 |-|-|-|-|-|
@@ -148,29 +148,29 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 
 > 🔑 **本章要点**：四级共二十七章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 EngineCore 与 worker”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 十一章交付“能对线上问题做根因并向上游提 PR”。
 
-# 第 3 章：三条读法
+## 第 3 章：三条读法
 
 同一套章节，不同岗位关心的深度不同。下图给出三条主线，主线以外的章节按需查阅。
 
 ![按工作选路线：运维走测量与调参，引擎开发走调度与内存，研究走规模化](assets/00-index/fig-03.svg)
 
-## 3.1 部署与运维
+### 3.1 部署与运维
 
 目标是把模型稳定跑在 SLO 之内。主线是 01、02、03 打底，直接跳到 17 调参和 18 观测，再按需补 15 PD 分离和 19 集群路由。内核章节里 05 调度器和 07 块管理建议至少读概念部分，因为大多数调参动作改的就是这两处的行为：max_num_batched_tokens 改的是调度器的 token 预算，gpu_memory_utilization 改的是 BlockPool 里有多少块。
 
-## 3.2 引擎开发
+### 3.2 引擎开发
 
 目标是能改调度、缓存和 kernel 接入。主线是 01、02 之后把 04 到 10 全部读完，最后到 20 提 PR。这条线最长，也最依赖配套模拟器：先在 CPU 上把块池、哈希链和 token 预算跑通，再去主干对照，比直接啃 3781 行的 scheduler.py 快得多。有改动需求时先看 20 章的插件系统，很多定制不必 fork。
 
-## 3.3 规模化与研究
+### 3.3 规模化与研究
 
 目标是为一个大模型设计部署方案，或者评估一项新技术值不值得做。主线是 02 账本、05 调度和 08 前缀缓存打底，然后读完 L3 的 11 到 15。读每一章时带着同一张表：技术名、前提条件、收益口径、额外成本、和其他技术是否冲突。
 
 > 💡 **常见误区**：研究岗跳过 L1 直接读 PD 分离和 Wide-EP。没有亲手压测过单机，就判断不了博客里的数字在自己的负载下能不能复现。Wide-EP 博客的每卡 2.2k tok/s 是在 CoreWeave 的 H200 集群、InfiniBand 加 ConnectX-7 网卡、多节点类生产负载下测得的[[8]](https://vllm.ai/blog/2025-12-17-large-scale-serving)，换网络、换输入输出长度就要重测。
 
-# 第 4 章：起步前的准备
+## 第 4 章：起步前的准备
 
-## 4.1 前置知识
+### 4.1 前置知识
 
 - **Python 与 PyTorch**：能读懂 nn.Module、张量形状变换、asyncio 和 torch.distributed 的基本调用。vLLM 的 API server 是 asyncio 程序，读 04 章时会用到。
 - **Transformer 推理**：知道自回归生成、KV cache、prefill 和 decode 的区别，能说出 decode 每一步读多少字节的权重和 KV。
@@ -178,7 +178,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 - **注意力变体**：MHA、MQA、GQA、MLA 的 KV 形状差异直接决定显存账[[96]](https://arxiv.org/abs/1911.02150)[[23]](https://arxiv.org/abs/2305.13245)[[24]](https://arxiv.org/abs/2405.04434)。
 - **SGLang 经验（可选）**：读过 zero-to-sglang 会更快，1.3 节的对照表就是为这种情况准备的；没读过也不影响，每章原理部分会把 SGLang 的做法交代清楚。
 
-## 4.2 硬件
+### 4.2 硬件
 
 | 阶段 | 最低配置 | 说明 |
 |-|-|-|
@@ -189,7 +189,7 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 
 vLLM 主仓支持 NVIDIA CUDA、AMD ROCm、Intel XPU 和多种 CPU，其他硬件通过平台插件接入[[21]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)[[93]](https://docs.vllm.ai/en/latest/design/plugin_system/)。本系列以 NVIDIA 为主线，其他平台的差异集中写在 10 章和 20 章。
 
-## 4.3 安装
+### 4.3 安装
 
 两种方式：官方 Docker 镜像，或者用 uv 装 wheel。v0.32.0 的默认构建基于 CUDA 13.0，驱动要能跑 CUDA 13[[19]](https://github.com/vllm-project/vllm/releases/tag/v0.32.0)[[21]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)。
 
@@ -209,7 +209,7 @@ vllm serve Qwen/Qwen3-8B --host 0.0.0.0 --port 8000
 curl -s http://127.0.0.1:8000/v1/models
 ```
 
-## 4.4 配套仓库
+### 4.4 配套仓库
 
 配套代码在 [zero-to-vllm](../README.md)。目录按章编号，每个目录自带 README，写明运行方式、依赖和期望输出。
 
@@ -227,9 +227,9 @@ zero-to-vllm/
 
 约定：文件名以 sim\_ 开头的是 CPU 模拟器，以 gpu\_ 开头的需要 GPU，以 .sh 结尾的是启动或压测脚本，test\_ 开头的是 pytest 用例。源码对照的提交和发行版写在仓库 README 的版本基线里。
 
-# 第 5 章：学习节奏、验收与下一步
+## 第 5 章：学习节奏、验收与下一步
 
-## 5.1 节奏
+### 5.1 节奏
 
 按每周 8 到 10 小时估算，完整走一遍约十周。L2 和 L3 可以交叉读，例如读完 08 前缀缓存后插入 14 KV 卸载，两章讲的是同一批块在显存内外的两段生命周期。
 
@@ -245,7 +245,7 @@ zero-to-vllm/
 | 第 8 周 | 16、17 | 结构化输出开销实测、一份调参记录 |
 | 第 9 至 10 周 | 18、19、20，前沿 21、22 随读 | 一份 profile 分析、一个路由模拟、一个插件或 PR 草稿 |
 
-## 5.2 每级验收
+### 5.2 每级验收
 
 | 级别 | 验收题 | 交付物 |
 |-|-|-|
@@ -262,7 +262,7 @@ zero-to-vllm/
 
 下一步：从 VLLM-01 开始，第 2 章表格里的章节名可以直接点进去。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准。
 
@@ -462,7 +462,7 @@ zero-to-vllm/
 
 ---
 
-## 章节列表
+### 章节列表
 
 - [VLLM-01｜上手｜第一个服务：安装、vllm serve 与读懂启动日志](./01-first-server.md)
 - [VLLM-02｜上手｜推理账本：gpu_memory_utilization、KV 容量与 Roofline](./02-ledger.md)

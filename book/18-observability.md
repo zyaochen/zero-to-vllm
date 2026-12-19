@@ -6,9 +6,9 @@
 >
 > **代码**：[18-observability](../18-observability)。sim_metrics.py 有 8 个场景：intervals 按 stats.py 的公式拆一条请求的时间线。itl 用 06 章的混合负载把同一批 token 时间戳按三种口径各算一遍。buckets 在两家默认桶上跑 PromQL 的 histogram_quantile。hitrate 比较日志的 1000 条窗口和 rate[1m] / rate[5m]。profiler 逐行移植 `WorkerProfiler.step()` 和 torch schedule 的状态机。scrape_metrics.py 抓两次 `/metrics` 算窗口分位数，只用标准库。21 个单测钉住了区间公式、两家 ITL 的关系、各桶族档数、1000 条窗口和三种 profiler 窗口。profile.sh 是真机命令清单，metrics_matrix.md 是源码行号表。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## 观测要能区分两类状态
+### 观测要能区分两类状态
 
 profile.sh 已接入双模型。保留请求层 TTFT、TPOT、ITL 与错误率，同时核对全注意力 KV、GDN 状态及 runtime workspace；实际指标名以引擎暴露内容为准，不编造状态专用指标。
 
@@ -27,11 +27,11 @@ MoE 增加专家负载不均和 dispatch/combine 通信的 trace 分析。分桶
 9. **直方图的序列数随 DP 线性涨**。每个 engine 308 条直方图序列，DP=8 就是 2,464 条。加桶前先算序列数：把 ITL 族改成 40 个桶，DP=8 多 336 条。
 10. **排查顺序依次是指标、torch profiler 和 nsys**。先用两次 `/metrics` 抓取定位是 queue、prefill 还是 decode 涨了。queue 涨是容量问题，回到 17 章。prefill / decode 涨用 torch profiler 找算子。GPU 时间线上有空隙再上 nsys。
 
-# 第 1 章：一条请求的时间戳
+## 第 1 章：一条请求的时间戳
 
 ![TTFT 从前端收到请求算起，queue / prefill / decode 从 engine 的时间戳算起](assets/18-observability/fig-01.svg)
 
-## 1.1 四个时间戳，两个时钟
+### 1.1 四个时间戳，两个时钟
 
 vLLM 的请求级指标来自 2024 年初的 PR #2316，它把 Prometheus 指标重构了一遍，加上了请求级的 TTFT、e2e 等直方图[[1]](https://github.com/vllm-project/vllm/pull/2316)。V1 引擎之后，这些指标由 [stats.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/stats.py) 计算，用到四个时间戳。`arrival_time` 由前端在 tokenize 之前打。`queued_ts`、`scheduled_ts` 由 engine core 在请求进入 waiting 队列、被调度时以事件形式带回。`first_token_ts` 和 `last_token_ts` 是 engine core 输出那一步的时间戳。前端和 engine core 是两个进程，设计文档专门强调：每个进程的 monotonic 时钟起点不同，跨进程比较 monotonic 时间戳没有意义，区间必须用同一进程的两个时间戳相减[[2]](https://docs.vllm.ai/en/latest/design/metrics/)。
 
@@ -57,13 +57,13 @@ decode 中抢占    710.0 ms  400.0 ms  300.0 ms    5.48 s     5.78 s    6.19 s 
 
 无抢占那一行，TTFT 710 ms 比 queue + prefill 的 700 ms 多出 10 ms，正好是模拟里设的 tokenize 时间。真机上这个差值还包括多模态预处理、前端和 engine 之间的 IPC。看板上 TTFT 涨了而 queue 和 prefill 都没动，就去查前端：tokenizer 线程是否跑满、API server 进程是否不够（17 章的 CPU 核数公式）。
 
-## 1.2 TPOT 的单 token 请求
+### 1.2 TPOT 的单 token 请求
 
 TPOT 的分母是 n − 1，只输出一个 token 的请求没有 decode 段。stats.py 613 行把它记成 0 写进 `vllm:request_time_per_output_token_seconds`；[serve.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/benchmarks/serve.py) 628–661 行算 bench 的 TPOT 时直接剔除这类请求[[3]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。分类、打分这类 `max_tokens=1` 的流量一多，Prometheus 里的 TPOT 均值会被拉低，而 bench 报告里看不到这个效应。SGLang 的 TPOT 直方图同样剔除 completion < 2 的请求[[4]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/references/production_metrics.mdx)。
 
 还有一处要注意：TPOT 直方图是按请求记的，每条请求一个样本；ITL 直方图是按输出事件记的，长回复贡献的样本多得多。所以同一负载下 TPOT p99 和 ITL p99 差很远：第 3 章的混合负载里，逐 token 解码时 ITL p99 265.8 ms，TPOT p99 只有 40.3 ms。ITL p99 反映“偶尔一步很慢”（比如长 prefill 挤进来），TPOT p99 反映“某条请求整体很慢”。
 
-# 第 2 章：抢占落在哪一段
+## 第 2 章：抢占落在哪一段
 
 ![同样被抢占 1.5 秒，发生在 prefill 里抬高 TTFT，发生在 decode 里抬高 TPOT](assets/18-observability/fig-02.svg)
 
@@ -79,11 +79,11 @@ decode 中的抢占对 TPOT 的影响被 199 个 token 摊薄，只多了 7.5 ms
 
 queue 不含重新排队的时间，因此 `vllm:request_queue_time_seconds` 平稳时，请求仍可能因反复抢占而滞留队列。KV 吃紧时 queue 可能很平，prefill 或 decode 却在涨，原因正是请求被反复抢占。这种情况下该看的是 `kv_cache_usage_perc` 是否贴近 1、`num_preemptions` 的 rate，然后回到 17 章调显存和 max_num_seqs。
 
-# 第 3 章 ITL：同一批时间戳的三种口径
+## 第 3 章 ITL：同一批时间戳的三种口径
 
 ![开了投机解码，vLLM 的 ITL 均值变成 SGLang 的 2.5 倍，两边都没算错](assets/18-observability/fig-03.svg)
 
-## 3.1 vLLM 按事件记，SGLang 按 token 记
+### 3.1 vLLM 按事件记，SGLang 按 token 记
 
 stats.py 548–560 行：每次 engine core 为某条请求吐出一批新 token，如果它不在 prefill 阶段，就把这一次与上一次的时间差作为一个 ITL 样本。一次吐几个 token 不影响样本数。逐 token 解码时一次一个，没有区别；投机解码（13 章）一次可能吐出 1 + 接受的草稿数个 token，vLLM 仍只记一个样本，值是这一整步的耗时。
 
@@ -103,15 +103,15 @@ SGLang 的 `observe_inter_token_latency`（metrics_collector.py 2161 行[[6]](ht
 
 TPOT 两种情况下都是 19.6 ms：它是 decode 总时长除以 token 数，与分组无关。所以跨引擎、或开关投机解码前后比较“每个 token 多快”，用 TPOT；想知道“用户看到的流式卡顿有多长”，用 vLLM 的 ITL，因为流式输出的一次推送对应的就是一个输出事件。开了投机解码后在 vLLM 看板上看到 ITL 均值变大，原因是一次推送的 token 变多了，生成并没有变慢。
 
-## 3.2 bench 的 ITL 又是哪一种
+### 3.2 bench 的 ITL 又是哪一种
 
 `vllm bench serve` 在客户端按收到的流式分片计时，每个分片一个 ITL 样本，口径接近 vLLM 的服务端 ITL，只是多了网络和 detokenize。SGLang 文档也提醒：平均 TPOT 的倒数不等于平均每秒 token 数，因为一个按请求平均、一个按 token 平均[[4]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/references/production_metrics.mdx)。对外报数时写清楚是哪一种，并注明是否开了投机解码。
 
-# 第 4 章 直方图桶：p99 是插值出来的
+## 第 4 章 直方图桶：p99 是插值出来的
 
 ![真实 TTFT p99 是 1.08 秒，vLLM 默认桶插值出 1.64 秒](assets/18-observability/fig-04.svg)
 
-## 4.1 histogram_quantile 只知道桶边界
+### 4.1 histogram_quantile 只知道桶边界
 
 Prometheus 的经典直方图只存每个桶的累计计数。`histogram_quantile(0.99, …)` 先找到第 99 百分位落在哪个桶，再在桶内做线性插值；误差上限就是这个桶的宽度[[8]](https://prometheus.io/docs/practices/histograms/)。落进 +Inf 桶时，它返回最后一个有限上界，这时的 p99 只是一个下界。
 
@@ -129,7 +129,7 @@ ITL     p99   265.8 ms      265.2 ms (-0%)     330.5 ms (+24%)      265.2 ms (-0
 
 TTFT p99 真实值 1.08 s，落在 vLLM 的 (1.0, 2.5] 桶里。这个桶里的样本大多挤在 1.0 附近，线性插值却假设它们均匀分布，于是给出 1.64 s，偏高 51%。SGLang 默认桶在这一段是 (1, 2]，偏高 31%。ITL p50 的问题正好相反：65% 的样本 ≤ 10 ms，全挤在 vLLM 的第一个桶 (0, 0.01] 里，p50 只能在 0–10 ms 之间插值，得到 7.6 ms，偏低 13%。
 
-## 4.2 按 SLO 加桶
+### 4.2 按 SLO 加桶
 
 修法是把桶边界加密到 SLO 附近。vLLM 用 `--custom-histogram-buckets` 传 JSON，键是 buckets.py 里的族名，8 个族都能改（[observability.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/observability.py) 70、167–180 行）[[9]](https://docs.vllm.ai/en/latest/configuration/serve_args/)：
 
@@ -155,7 +155,7 @@ MODEL_PROFILE=dense TP=2 bash ../01-first-server/serve.sh --custom-histogram-buc
 | request_params_n / request_num_preemptions | 5 / 7 | n 参数、每请求抢占次数 |
 | kv_cache_residency | 0.001–1800 s | kv_block\_\* 三个直方图，`--kv-cache-metrics` 时才注册 |
 
-# 第 5 章 命中率：按条数开窗还是按时间开窗
+## 第 5 章 命中率：按条数开窗还是按时间开窗
 
 ![低流量时，日志里的命中率要 8 分钟才跟上，rate(1m) 只要 1 分钟](assets/18-observability/fig-05.svg)
 
@@ -183,7 +183,7 @@ t = 600 s 时命中率从 80% 突然掉到 20%。2 req/s 时，1000 条请求要
 
 SGLang 的 `sglang:cache_hit_rate` 是 gauge，值是最近一个 prefill batch 的命中率；另有一个默认 15 s 的时间窗口版本，由 `SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS` 控制（metrics_reporter.py 79–97、826–865 行）[[11]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/metrics_reporter.py)。gauge 只保留抓取那一刻的值，两次抓取之间的 batch 都丢了，所以跨引擎比较时，用 SGLang 的 `sglang:cached_tokens_total` 和 prompt token counter 自己算比值，口径才和 vLLM 的 counter 对得上。
 
-# 第 6 章：KV 使用率不含前缀缓存
+## 第 6 章：KV 使用率不含前缀缓存
 
 ![kv_cache_usage_perc 只有 8.4% 时，79% 的块还存着能复用的前缀](assets/18-observability/fig-06.svg)
 
@@ -203,7 +203,7 @@ reset_prefix_cache 之后            0            0    24,956        0.0%       
 
 SGLang 的 `sglang:token_usage` 也不含可驱逐缓存：pool_stats_observer.py 151–160、236–240 行算的是 used = total − (available + evictable)，多个池取 max 并保留两位小数[[12]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/scheduler_components/pool_stats_observer.py)。不同的是 SGLang 另外暴露了 `sglang:kv_evictable_tokens` 和 `sglang:kv_available_tokens` 两个 gauge（metrics_collector.py 438、445 行），能直接看出缓存装了多少；vLLM 目前没有对应的 gauge。
 
-# 第 7 章 prompt 吞吐：computed 还是 total
+## 第 7 章 prompt 吞吐：computed 还是 total
 
 ![命中 90% 时，日志的 prompt 吞吐只有 Prometheus 的十分之一](assets/18-observability/fig-07.svg)
 
@@ -221,17 +221,17 @@ SGLang 的 `sglang:token_usage` 也不含可驱逐缓存：pool_stats_observer.p
 
 SGLang 的 `sglang:prompt_tokens_total` 在请求结束时才累加，缓存命中单独记在 `cached_tokens_total`（metrics_collector.py 2100–2136 行）[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/observability/metrics_collector.py)。长请求还没结束时 SGLang 的 counter 不动，短窗口的 rate 会比 vLLM 抖；vLLM 是每个 iteration 累加。
 
-# 第 8 章 profiler：窗口怎样落到 engine step 上
+## 第 8 章 profiler：窗口怎样落到 engine step 上
 
 ![delay=3 从第 3 个 step 开始记，记满 5 个后仍要 /stop_profile 才写表](assets/18-observability/fig-08.svg)
 
-## 8.1 三种 profiler，一个入口
+### 8.1 三种 profiler，一个入口
 
 profiling 文档开头就有一条警告：profiling 只给开发者用，终端用户不应该打开，它会明显拖慢推理。选型建议是 Nsight Systems 开销低，适合性能敏感的分析；PyTorch profiler 开销中等，信息更多（调用栈、显存、shape）[[13]](https://docs.vllm.ai/en/latest/contributing/profiling/)。三种后端共用一个开关 `--profiler-config`（v0.13.0 起），`profiler` 字段取 torch、cuda 或 proton，实现分别是 [wrapper.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/profiler/wrapper.py) 里的 `TorchProfilerWrapper`（228 行）、`CudaProfilerWrapper`（682 行，调 `torch.cuda.profiler.start/stop` 并加 NVTX range）和 `ProtonProfilerWrapper`（468 行）。配了 profiler 之后 API server 才挂上 `/start_profile` 和 `/stop_profile` 两个路由，启动时会打一条 “This should ONLY be used for local development!” 的警告（[api_router.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/serve/profile/api_router.py)）。
 
 torch profiler 的选项默认值：`torch_profiler_with_stack` 开、`use_gzip` 开、`dump_cuda_time_total` 开，`record_shapes`、`with_memory`、`with_flops` 关（[profiler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/profiler.py) 117–134 行）。每个 worker 在 `torch_profiler_dir` 下写两个文件：`rank0.<id>.pt.trace.json.gz` 用 Perfetto 打开，`rank0.profiler_out.txt` 是汇总表；AsyncLLM 前端的 CPU trace 叫 `<hostname>_<pid>.async_llm`。设了 `profile_prefix` 时文件名前面加 `<prefix>_`，多次会话不会互相覆盖。汇总表在 `_stop` 里生成（415–435 行）：有 GPU 活动时按 `self_device_time_total` 排序；只记 CPU 时才按 `self_cpu_time_total` 排、取 50 行。stop 时的落盘很慢，文档给的例子是 H100 上 llama 70B 约 100 条请求的数据要 10 分钟，所以 profiling 时只发少量请求。
 
-## 8.2 delay / max 与 wait / warmup / active
+### 8.2 delay / max 与 wait / warmup / active
 
 窗口控制有两层。外层是 vLLM 的 `WorkerProfiler`（36 行起）：每次 `execute_model` 调一次 `step()`（[gpu_worker.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py) 1222、1362 行），130–160 行先把计数加 1，再判断是否等于 `delay_iterations`，等于时才 start；记满 `max_iterations` 个有效 step 后，在下一个 step 里调 `stop()`。内层是 torch 自己的 schedule：只有 wait 或 warmup 大于 0 时才建（279–321 行）[[14]](https://docs.pytorch.org/docs/stable/profiler.html)。
 
@@ -256,7 +256,7 @@ curl -X POST http://localhost:8000/stop_profile
 
 记满 max 之后 worker 端的 profiler 已经自动停了，但文档要求仍然调 `/stop_profile`：AsyncLLM 在 `start_profile` 里用 `_profile_session_active` 标记会话（[async_llm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py) 1145–1151 行），没 stop 就再 start 会抛 `ProfilerAlreadyActiveError`，HTTP 返回 409。delay / max 也不作用于前端的 CPU profiler，它从 start 一直记到 stop。`vllm bench serve --profile` 会在压测前后自动调这两个接口[[3]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。
 
-## 8.3 nsys 与 proton
+### 8.3 nsys 与 proton
 
 torch profiler 回答“哪个算子慢”，回答不了“两个 kernel 之间 GPU 为什么空着”。后者要看 nsys 的时间线[[15]](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。vLLM 的做法是把 `profiler` 设成 cuda，`/start_profile` 就变成 `cudaProfilerStart`，nsys 用 `--capture-range=cudaProfilerApi` 只抓这段；`--capture-range-end repeat` 让每次 start / stop 各出一份报告。worker 是子进程，要加 `--trace-fork-before-exec=true`。CUDA graph 里的 kernel 要 `--cuda-graph-trace=node` 才能逐个看到。文档还建议设 `VLLM_WORKER_MULTIPROC_METHOD=spawn`，因为 nsys 对 fork 出来的进程有已知问题[[13]](https://docs.vllm.ai/en/latest/contributing/profiling/)：
 
@@ -277,7 +277,7 @@ proton 是 Triton 的 profiler，适合看 Triton kernel 的聚合耗时。CUDA 
 
 SGLang 的 profiler 入口也是 `/start_profile`，输出目录由 `SGLANG_TORCH_PROFILER_DIR` 指定。`start_step` 包含该步，`num_steps` 记满自动结束：start_step=3、num_steps=10 记的是第 3–12 步；`activities` 里写 `CUDA_PROFILER` 就交给外层的 nsys[[16]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/developer_guide/benchmark_and_profiling.mdx)。两家的起点语义恰好一致（都从第 N 步开始记），区别在结束：vLLM 记满后还要手动 stop 才能开下一轮。
 
-# 第 9 章：时间序列数与多进程
+## 第 9 章：时间序列数与多进程
 
 ![vLLM 每个 engine 暴露 308 条直方图序列，DP=8 就是 2,464 条](assets/18-observability/fig-09.svg)
 
@@ -305,7 +305,7 @@ request_num_preemptions        7         1             10
 
 多进程方面，指标早年在 engine core 进程里收集，再用 prometheus_client 的 multiprocess 模式暴露给 API server；现在指标在 API server 进程里收集，只有 `--api-server-count > 1` 时才用 multiprocess 模式[[2]](https://docs.vllm.ai/en/latest/design/metrics/)[[18]](https://github.com/vllm-project/vllm/pull/17546)。[prometheus.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/prometheus.py) 17 行的 `setup_multiprocess_prometheus` 负责设置 `PROMETHEUS_MULTIPROC_DIR`。多 API server 时每个进程各写一份文件，抓取时合并；gauge 的合并方式和单进程不同，看 KV 使用率这类 gauge 时注意它来自哪个进程。指标弃用也有固定节奏：X.Y 版弃用的指标在 X.Y+1 隐藏，可以用 `--show-hidden-metrics-for-version=X.Y` 临时找回[[5]](https://docs.vllm.ai/en/latest/usage/metrics/)，升级前查一遍看板用到的指标名。
 
-# 第 10 章：对照 SGLang
+## 第 10 章：对照 SGLang
 
 ![同名指标在两家不是同一个数：ITL、TPOT、命中率、KV 使用率的口径各不相同](assets/18-observability/fig-10.svg)
 
@@ -328,11 +328,11 @@ request_num_preemptions        7         1             10
 
 两家相同的地方也记一下：两家的 TTFT 都从请求到达算起，KV 使用率都不含可驱逐的前缀缓存，profiler 的起点都是“从第 N 步开始记”。迁移看板时这几项可以直接对应，只需改前缀和桶。
 
-# 第 11 章：真机实验
+## 第 11 章：真机实验
 
 ![先抓两次 /metrics 看清是哪一段慢，再决定开 torch profiler 还是 nsys](assets/18-observability/fig-11.svg)
 
-## 11.1 命令
+### 11.1 命令
 
 ```bash
 # 在 zero-to-vllm/18-observability 目录执行；每段独立运行，不整块执行
@@ -359,7 +359,7 @@ MODEL_PROFILE=dense bash profile.sh torch-bench
 
 先核对指标名称、计数窗口和直方图边界，再比较日志、Prometheus 与客户端结果。p99 落入 +Inf 桶时只能报告下界；加密桶后仍要用同一时间窗口的逐请求样本核对，不能保证一定接近另一窗口的 bench 分位数。torch-window 的延迟按 worker step 计，固定等待 60 秒不保证已经跳过 5000 步并采满 20 步，须从 trace 确认实际采样窗口。脚本拒绝复用已有 OUT，将 torch、proton 目录和 nsys 报告前缀放在本次服务端 OUT 内；引擎启动、torch-bench 与 nsys-stats 的输出写入日志，torch-bench 要求非空的详细 bench.json。即使 JSON 已存在，命令退出非零仍算失败。metrics、torch-window、sgl-torch 尚未统一保存完整输出，仍需额外归档；手工窗口中断时还须确认服务端是否停止采样。run.txt 只记录所选配置，无法核验服务端实际加载的模型和引擎版本，须配对保存对应启动日志。分析时分别识别全注意力、GDN 和专家通信，不预设最耗时 kernel 的排序。离线检查只验证参数与失败处理，当前双模型的 profiler 接口、trace 和 GPU 结果仍待实机验证。
 
-## 11.2 源码阅读顺序
+### 11.2 源码阅读顺序
 
 依序阅读：[stats.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/stats.py)（时间戳、区间公式、CachingMetrics）；[loggers.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/loggers.py)（日志与 Prometheus 两个 logger，指标定义和桶映射）；[buckets.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/buckets.py)（8 个桶族）；[observability.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/observability.py)（开关和自定义桶）；[block_pool.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/block_pool.py) 921 行（KV usage）；[wrapper.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/profiler/wrapper.py)（三种 profiler 与窗口控制）；[profiler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/profiler.py)。设计背景读 Metrics 设计文档[[2]](https://docs.vllm.ai/en/latest/design/metrics/)，用法读 Production Metrics 与 Profiling 两篇[[5]](https://docs.vllm.ai/en/latest/usage/metrics/)[[13]](https://docs.vllm.ai/en/latest/contributing/profiling/)。SGLang 对照读 `observability/metrics_collector.py`、`scheduler_components/pool_stats_observer.py`、`scheduler_components/metrics_reporter.py` 和 Production Metrics 文档。行号都在 metrics_matrix.md。
 
@@ -378,7 +378,7 @@ MODEL_PROFILE=dense bash profile.sh torch-bench
 
 到这里，单个实例从调参到观测都有了。实际部署很少只有一个实例：多个副本前面要有按前缀和负载路由的网关，要在 K8s 上滚动升级，RL 训练还要求推理实例能腾出显存、接收新权重。下一篇 VLLM-19 讲集群与 RL：路由、K8s 部署、sleep mode 与权重同步。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
 

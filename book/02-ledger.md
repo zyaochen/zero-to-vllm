@@ -6,9 +6,9 @@
 >
 > **代码**：[02-ledger](../02-ledger)。sim_profile_run.py 按 `determine_available_memory` 的顺序把启动日志复算一遍，每一步都打印对应的日志原文；sim_ledger.py 只看模型结构和 GPU 规格做事前估算。两个脚本都只依赖 Python 标准库。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## 双模型的 KV 与状态分别记账
+### 双模型的 KV 与状态分别记账
 
 Qwen3.8-27B 的 BF16 全注意力 KV 为 64 KiB/token；Qwen3.5-35B-A3B 为 20 KiB/token，均为 TP1。按卷积历史 3 位、BF16 卷积状态、FP32 时间状态及单份状态计算，前者每序列约 146.81 MiB，后者约 61.41 MiB。状态不能再乘上下文长度，也不能遗漏。
 
@@ -28,7 +28,7 @@ python3 sim_ledger.py --model qwen3.5-35b-a3b --gpu h100-sxm --tp 2
 5. **decode 是带宽题**。Qwen3-8B 在 H100 上做 decode，算术强度从 bs=1 的 1 FLOP/Byte 爬到 bs=1024 的 51，离拐点 295 还差六倍。上下文 2K 时吞吐上限约 10,500 tok/s，bs 过了 128 以后吞吐只涨 35%，每步耗时却涨 6 倍。batch 大小要按 TPOT 预算定，越大并不越好[[3]](https://dl.acm.org/doi/10.1145/1498765.1498785)[[4]](https://arxiv.org/abs/2402.16363)。
 6. **改 KV 容量有六个旋钮，作用在账本的不同行**。util、max_num_batched_tokens、图估计开关作用在减数上。`--kv-cache-memory-bytes` 和 `--num-gpu-blocks-override` 直接跳过测量。`--max-model-len auto` 反过来让上下文去迁就容量。固定机型的集群还可以打开 startup plan，把这次量好的账存下来，下次同配置启动直接复用。
 
-## 开场实验：KV cache 开和关
+### 开场实验：KV cache 开和关
 
 后面七章大半在算 KV 占多少显存、decode 能跑多快，先用一个小实验看清楚它省的是什么。[02-ledger](../02-ledger) 的 `kv_cache_timing.py` 用 numpy 写了一个 4 层的小 decoder（d=128，4 个头，d_ff=512，vocab=512，float64 随机权重），同一个 prompt 用两种做法各 greedy 生成 96 个 token：不带 cache 时，每生成一个 token 都把整段序列重新过一遍模型；带 cache 时只算新 token 一行，K、V 从缓存里取。两种做法生成的 token 必须完全相同，脚本会检查。
 
@@ -45,7 +45,7 @@ python3 test_kv_cache_timing.py
 
 第三条命令换成 Qwen3-0.6B 的尺寸只算账（28 层，d=1024，prompt 512，生成 256）：带 cache 0.95 TFLOP，不带 cache 202.55 TFLOP，差 212.3 倍。真实部署里没有人关掉 KV cache。这个实验说明的是另一件事：从「每步只算一个 token」开始，decode 的运算量小到喂不饱 GPU，瓶颈转到读权重和读 KV 的带宽上，第 5 章的 Roofline 就建立在这个前提上；而带宽的代价是显存，第 1 到 3 章算的就是这笔账。
 
-# 第 1 章 问题：54.84 GiB 的由来
+## 第 1 章 问题：54.84 GiB 的由来
 
 VLLM-01 的示意日志里有两个对账用的数：54.84 GiB 和 399,312 token。上线前总有人问：能不能再多塞一点？换 H200 能多多少？开 TP=2 呢？要回答这些问题，得先知道这两个数是怎么算出来的。vLLM 不让你直接配置 KV 大小（除非你明确绕过测量，见第 6 章），它给你一个总预算，然后把能量到的非 KV 开销一项项扣掉，余下的全部给 KV。
 
@@ -53,7 +53,7 @@ VLLM-01 的示意日志里有两个对账用的数：54.84 GiB 和 399,312 token
 
 ![非 KV 显存分三类，vLLM 用三种不同的方法量它们](assets/02-ledger/fig-02.svg)
 
-## 1.1 三类非 KV 显存
+### 1.1 三类非 KV 显存
 
 `memory_profiling` 的文档字符串把一张卡上的显存分成三类：别的进程用的、当前 vLLM 实例里 torch 用的、当前实例里 torch 之外用的（NCCL、cuBLAS workspace、CUDA 上下文）（[mem_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/utils/mem_utils.py)）。按“会不会留下来”再切一刀，就得到账本上的三项减数：
 
@@ -67,9 +67,9 @@ VLLM-01 的示意日志里有两个对账用的数：54.84 GiB 和 399,312 token
 
 > 💡 **为什么权重 15.27 和 consumed 15.89 之间差了 0.62**：这 0.62 GiB 是 CUDA 上下文、NCCL 通信缓冲和 cuBLAS workspace 这类 torch 看不见的分配。单卡时它相对稳定；TP 多卡时 NCCL 缓冲会变大，所以 sim_ledger.py 把它单独列成 `--nontorch-gib`，用实测值校准。
 
-# 第 2 章 原理：四张快照和一次减法
+## 第 2 章 原理：四张快照和一次减法
 
-## 2.1 时间顺序：KV 在第三张快照之后才分配
+### 2.1 时间顺序：KV 在第三张快照之后才分配
 
 `determine_available_memory` 的执行顺序决定了每个数是在什么状态下量出来的。下图把一次启动拆成七段，标出四次显存快照的位置。橙色是只为测量而存在、量完即丢的分配；蓝色是会留在卡上的。
 
@@ -77,13 +77,13 @@ VLLM-01 的示意日志里有两个对账用的数：54.84 GiB 和 399,312 token
 
 顺序里有两个容易被忽略的细节。第一，profile_run 和图估计都发生在 KV 分配**之前**，这时卡上几乎是空的，量出来的峰值不会和 KV 打架。第二，CUDA Graph 的实际捕获发生在 KV 分配**之后**，所以估计值必须提前从 KV 里扣出来；如果不扣，KV 吃满 requested，捕获时就只能从 requested 之外的那 8% 里拿显存。v0.21.0 之前的版本就是这样做的，这也是为什么老版本在 util 调到 0.95 以上时经常在捕获阶段 OOM[[5]](https://docs.vllm.ai/en/latest/design/cuda_graphs/)。
 
-## 2.2 第一步：request_memory
+### 2.2 第一步：request_memory
 
 预算只有一行：`requested = ceil(total × util)`（[utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/utils.py)）。total 取自 `mem_get_info()[1]`，H100 80GB SXM 上是 85,045,231,616 B，也就是 79.20 GiB，和标称的 80 GB 对不上。乘以 0.92 向上取整得 78,241,613,087 B = 72.87 GiB。
 
 同一个函数还做一次检查：启动前的空闲显存必须不小于 requested，否则直接报 `Free memory on device … is less than desired GPU memory utilization`。示意日志里启动前空闲 78.70 GiB，满足。这个检查意味着 util 是一个**绝对量**：同一张卡上跑两个实例，各设 0.45，加起来才是 0.9；第二个实例启动时看到的空闲显存已经少了第一个实例的那份，但它的 requested 仍按整卡算[[6]](https://docs.vllm.ai/en/latest/configuration/conserving_memory/)。
 
-## 2.3 第二步：memory_profiling 和 profile_run
+### 2.3 第二步：memory_profiling 和 profile_run
 
 profile_run 用 `max_num_batched_tokens`（这里是 8192）个 dummy token 跑一次 forward，再跑 sampler（[model_runner.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/model_runner.py)）。它有三处设计要细看：
 
@@ -101,7 +101,7 @@ weights memory: 15.27GiB.
 
 这一行只在 `VLLM_LOGGING_LEVEL=DEBUG` 时打印。non_kv = consumed + transient = 15.89 + 1.43 = 17.32 GiB，注意 transient 用的是“峰值减常驻”，没有直接加整个峰值：常驻部分已经在 consumed 里算过一次，再加整个峰值就重复计了。源码里有一行注释专门说这件事。
 
-## 2.4 第三步：CUDA Graph 估计
+### 2.4 第三步：CUDA Graph 估计
 
 ![51 个捕获尺寸只真捕获 2 张 FULL 图：其余 49 张按第二张外推](assets/02-ledger/fig-04.svg)
 
@@ -113,7 +113,7 @@ weights memory: 15.27GiB.
 
 预扣图显存是 v0.21.0 才改成默认的，所以日志会额外打印一行提示，告诉你“按老口径你现在相当于设了多少”：delta = 0.71 / 79.20 = 0.008964，当前 0.92 等价于旧口径的 0.9110；想保持升级前的 KV 大小，就把 util 调到 0.9290。不想预扣可以设 `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0`，KV 变成 55.55 GiB / 404,480 token，图显存从 requested 之外的余量里出[[7]](https://docs.vllm.ai/en/latest/configuration/env_vars/)。
 
-## 2.5 减法和日志末尾的两个建议值
+### 2.5 减法和日志末尾的两个建议值
 
 ![从 72.87 减到 54.84：每一级都能在日志里找到原数](assets/02-ledger/fig-05.svg)
 
@@ -135,9 +135,9 @@ to fully utilize gpu. Current kv cache memory in use is 58882048000 bytes.
 
 **主干补充：可扩展 KV 的余量还要覆盖分配器碎片**。上面的日志和数值仍属于 0d6f92a 基线。2026 年 11 月 13 日合入的 2cfbe17 在可扩展 KV 定容预热中，额外记录 PyTorch 保留显存的峰值增长，并扣除该步骤留下的常驻分配。定容时从预算与物理余量的较小值中，扣除瞬时分配峰值与保留显存增长的较大者；两者取最大值，不相加。原有安全余量仍按瞬时分配峰值计算，不能把这次修改理解成固定增加一笔显存[[[[Bugfix] Keep extensible KV cache headroom for measured allocator fragmentation]]](https://github.com/vllm-project/vllm/pull/67296)。上游纯算术用例在瞬时峰值为 1 GiB、保留显存增长为 2 GiB 时，得到 4 GiB 的 KV 预算；这只是给定输入下的函数结果，不是真机容量或 OOM 消除证明[[test_measure_kv_cache_bytes：可扩展 KV 预算测试]](https://github.com/vllm-project/vllm/blob/2cfbe17c928b45d9f70eb5e385c7f57533e466a4/tests/v1/worker/test_extensible_kv_cache.py)。
 
-# 第 3 章：从 GiB 到 token
+## 第 3 章：从 GiB 到 token
 
-## 3.1 每 token 每层占多少
+### 3.1 每 token 每层占多少
 
 容量账的第二半是除法，除数是每个 token 的 KV 字节数。标准注意力的公式是 2 × num_kv_heads × head_dim × dtype_bytes × num_layers，前面的 2 是 K 和 V。vLLM 里对应 `AttentionSpec` 的 `page_size_bytes`：一页 block_size 个 token，每格存 (head_size + head_size_v) × dtype 字节（[kv_cache_interface.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/kv_cache_interface.py)）。不同的注意力结构，这个数可以差 40 倍以上：
 
@@ -147,7 +147,7 @@ Qwen3-8B 是 32 个 query 头、8 个 KV 头的 GQA[[8]](https://arxiv.org/abs/2
 
 DeepSeek 的 MLA 走得更远：不存 K 和 V，只存一个 512 维的压缩 latent 加 64 维的 RoPE 部分，BF16 下每层每 token 1,152 B[[11]](https://arxiv.org/abs/2405.04434)[[12]](https://arxiv.org/abs/2412.19437)。DeepSeek-V3.2 的稀疏注意力格式 `fp8_ds_mla` 把 latent 存成 FP8，带 4 个 fp32 scale，RoPE 部分保持 BF16，每层 656 B；更激进的 nvfp4 格式只有 352 B。量化 KV 的精度问题留到第 12 章[[13]](https://vllm.ai/blog/2026-04-22-fp8-kvcache)。
 
-## 3.2 块、token 和 null block
+### 3.2 块、token 和 null block
 
 ![日志里的 399,312 token 包含一块永远不分配的 null block，调度器能用的是 399,296](assets/02-ledger/fig-07.svg)
 
@@ -164,17 +164,17 @@ vLLM 按块分配 KV，默认 block_size = 16。一块 = 16 × 147,456 = 2,359,2
 
 “9.75x”这个倍数最容易被误读。它是**最坏情况下**的并发数：每条请求都写满 40,960 token。线上的平均上下文通常小得多，平均 4K 时同一个池子能装 399,296 / 4,096 ≈ 97 条；平均 1K 时约 390 条，此时 max_num_seqs（这里是 1024）还不是瓶颈，但调度器的 token 预算和 decode 的带宽会先成为瓶颈，见第 5 章。
 
-## 3.3 TP 对每 token 字节数的影响
+### 3.3 TP 对每 token 字节数的影响
 
 TP 按头切 KV：每张卡只存 num_kv_heads / tp 个头，每 token 字节数随之减半[[16]](https://arxiv.org/abs/1909.08053)。但 KV 头不能切成半个：tp 大于 KV 头数时，`QKVParallelLinear` 让每张卡复制一份完整的 KV 头，`num_kv_head_replicas = tp / total_kv_heads`（[linear.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/model_executor/layers/linear.py)）。Qwen3-8B 有 8 个 KV 头，TP=16 时每卡仍存 1 个头，每 token 18 KiB，和 TP=8 一样。
 
 MLA 更特殊：latent 不分头，每张 TP 卡都存一份完整副本，TP 完全不摊薄每 token 的 KV。DeepSeek-V3 在 8 卡上每卡每 token 仍是 61 × 1,152 B = 68.6 KiB。想在 MLA 上摊薄 KV，要用 decode context parallel（DCP）按 token 切，第 11 章再讲[[17]](https://vllm.ai/blog/2026-08-07-decode-context-parallelism)。
 
-# 第 4 章 对照：SGLang 先估后分
+## 第 4 章 对照：SGLang 先估后分
 
 ![同一张 H100：vLLM 实测得 54.84 GiB KV，SGLang 按公式预留得约 50 GiB](assets/02-ledger/fig-08.svg)
 
-## 4.1 SGLang 的公式
+### 4.1 SGLang 的公式
 
 SGLang 的 `--mem-fraction-static` 定义为（权重 + KV 池）/ 整卡显存。不指定时，`handle_gpu_memory_settings` 先估出激活和 CUDA Graph 要留多少，再反推这个比例[[1]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py)[[18]](https://docs.sglang.io/docs/advanced_features/server_arguments)。H100 80GB、TP=1 时：
 
@@ -189,7 +189,7 @@ SGLang 的 `--mem-fraction-static` 定义为（权重 + KV 池）/ 整卡显存�
 
 gpu_mem 取自 `nvidia-smi` 的 memory.total，H100 上是 81,559 MiB。mem_fraction_static = round((81,559 − 13,904) / 81,559, 3) = 0.830。VLLM-01 第 5 章的画板写的是 13,440 MiB，漏掉了 prefill 图那一项：SGLang 主干默认也捕获 prefill 的 CUDA Graph，58 个尺寸来自 `generate_prefill_cuda_graph_batch_sizes(8192)`[[19]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/cuda_graph_hook.py)，每个按 8 MiB 计（只算非 torch 部分，torch 部分在捕获时复用）。这里更正。
 
-## 4.2 KV 预算的实际换算
+### 4.2 KV 预算的实际换算
 
 比例算出来之后，加载完权重再看一次空闲显存：`rest = 加载后 free − 加载前 free × (1 − mfs)`，出自 SGLang 的 `_profile_available_bytes`[[2]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/mem_cache/kv_cache_configurator.py)。代入示意日志的数：63.43 − 78.70 × 0.170 = 50.05 GiB，按每 token 144 KiB 约 364,487 token。SGLang 的 page_size 默认是 1，没有块取整，也没有 null block 这一层。
 
@@ -199,9 +199,9 @@ SGLang 也在往测量的方向走。主干里有一个 `SGLANG_ENABLE_POST_CAPT
 
 > 💡 **迁移时别直接搬数字**：SGLang 的 0.83 和 vLLM 的 0.92 不是同一个量。前者圈的是权重加 KV，后者圈的是整个实例。从 SGLang 迁过来想得到相近的 KV，不要把 mem_fraction_static 抄成 gpu_memory_utilization；先用默认 0.92 启动一次，看 `GPU KV cache size`，再按第 6 章的旋钮调。
 
-# 第 5 章 Roofline：decode 的天花板
+## 第 5 章 Roofline：decode 的天花板
 
-## 5.1 每一步要读多少字节
+### 5.1 每一步要读多少字节
 
 容量回答的是“装得下多少”，Roofline 回答的是“跑得多快”[[3]](https://dl.acm.org/doi/10.1145/1498765.1498785)。decode 每一步对每条序列只生成一个 token，但必须把全部权重读一遍，再把每条序列的 KV 读一遍。忽略激活读写，每步的 HBM 流量和计算量是：
 
@@ -226,19 +226,19 @@ H100 SXM 的 BF16 稠密算力是 989 TFLOPS，带宽 3.35 TB/s，拐点在 989 
 
 上表是上下文 2,048 时的数。随着 bs 增大，权重读取被摊薄，但 KV 读取跟 bs 成正比地涨，算术强度渐近于 2 × params / (ctx × kv_per_token)：ctx 2K 时是 54.2，ctx 8K 时只有 13.56。bs ≈ 54 时 KV 流量和权重流量持平；过了 128，吞吐只再涨 35%，每步耗时却涨 6 倍，TPOT 从 16 ms 变成 97 ms[[4]](https://arxiv.org/abs/2402.16363)。
 
-## 5.2 attention 层的算术强度瓶颈
+### 5.2 attention 层的算术强度瓶颈
 
 attention 自己的算术强度更低。GQA 下每读 1 字节 KV，要给共享它的 query 头各算一次，强度是 heads / kv_heads = 4。MLA 则不同：128 个头共享同一个 latent，BF16 下强度约 242，FP8 的 656 B 格式约 425，已经越过 H100 的拐点。MLA 在 decode 侧的价值就在这里：它把 attention 从带宽题变成了算力题[[11]](https://arxiv.org/abs/2405.04434)。
 
-## 5.3 Roofline 图的工程用法
+### 5.3 Roofline 图的工程用法
 
 - **定 batch 上限**：先定 TPOT 预算，比如 30 ms，在表里找到对应的 bs（约 256），再和 KV 能装的条数取小。max_num_seqs 设得比这个大，只会让 TPOT 超标。
 - **判断优化方向**：bs 小时权重读取占大头，量化权重（FP8、INT4）直接缩短每步时间；bs 大、上下文长时 KV 占大头，量化 KV 或换 MLA 模型更有效。第 12 章按这个思路展开。
 - **认清这是下限**：表里只算了 HBM 读取，不含 kernel 启动、调度、采样和 detokenize。实测离这条线有多远，第 3 章用压测去量；差距大的地方，就是第 9、10 章的 CUDA Graph 和注意力后端要解决的问题[[21]](https://vllm.ai/blog/2025-09-05-anatomy-of-vllm)。
 
-# 第 6 章：TP 和六个旋钮
+## 第 6 章：TP 和六个旋钮
 
-## 6.1 TP 从 1 到 16
+### 6.1 TP 从 1 到 16
 
 ![TP 从 1 到 8，单卡 KV token 数涨 10 倍；到 16 时 KV 头不够切，收益归零](assets/02-ledger/fig-10.svg)
 
@@ -246,7 +246,7 @@ TP 对 KV 容量有双重红利：权重按卡摊薄，给 KV 池让出空间；
 
 代价是每层两次 all-reduce。对 8B 这样一张卡就放得下的模型，多卡时更划算的往往是 DP：每张卡一个完整副本，没有通信，容量按卡线性叠加。TP 适合的是单卡放不下权重，或者单请求的 TPOT 必须压到很低的场景[[22]](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)。第 11 章展开。
 
-## 6.2 六个旋钮
+### 6.2 六个旋钮
 
 ![想改 KV 容量，有六个旋钮可拧：拧哪一个，取决于你想绕开减法的哪一级](assets/02-ledger/fig-11.svg)
 
@@ -261,15 +261,15 @@ TP 对 KV 容量有双重红利：权重按卡摊薄，给 KV 池让出空间；
 
 前三个是正常调参，作用在减数上，测量照常跑；后三个是绕过测量，风险需要自行承担[[23]](https://docs.vllm.ai/en/latest/configuration/engine_args/)[[6]](https://docs.vllm.ai/en/latest/configuration/conserving_memory/)[[24]](https://docs.vllm.ai/en/latest/configuration/optimization/)。`--kv-cache-memory-bytes` 的典型用法是：在目标机型上用默认配置启动一次，拿日志末尾的第一档建议值写进部署脚本。这样启动会快几秒，KV 大小在每台机器上完全一致，便于横向对比。风险在于它不再看 util，也不再检查卡上有没有别人，日志里会明确写 `This does not respect the gpu_memory_utilization config`。
 
-## 6.3 startup plan：把账本存下来
+### 6.3 startup plan：把账本存下来
 
 `VLLM_ENABLE_STARTUP_PLAN=1` 是更自动的做法（[startup_plan.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/startup_plan.py)）。每个 worker 在第一次启动后，把建议的 KV 字节数和启动前的空闲显存基线存成 JSON，放在 `VLLM_CACHE_ROOT/startup_plan/` 下；下次启动时，如果指纹匹配、并且当前空闲显存不少于记录的基线，就直接套用，跳过测量。
 
 指纹包括 vLLM 版本、`VllmConfig.compute_hash()`（模型、cache、并行、编译配置）、设备名、总显存、计算能力、torch 和 CUDA 版本、rank 和 world_size，不包括驱动版本。源码注释承认了这一点：只升级驱动时 plan 仍会命中，残余风险由“空闲显存不少于基线”这道检查兜住。默认关闭，适合机型固定、配置不常变的生产集群；VLLM-01 里讲的 `VLLM_CACHE_ROOT` 卷，这里又多了一个必须挂的理由。
 
-# 第 7 章 动手：自己算一遍
+## 第 7 章 动手：自己算一遍
 
-## 7.1 逐行复算启动日志
+### 7.1 逐行复算启动日志
 
 ```bash
 cd zero-to-vllm/02-ledger
@@ -281,7 +281,7 @@ python3 sim_profile_run.py --no-cg-estimate                             # 模拟
 
 输出按源码顺序分成 8 段：request_memory、memory_profiling、图估计、KV 可用、块与 token、util 提示行、建议值、SGLang 对照，每段都标了对应的源文件，数字和前四章一一对得上。用自己的日志跑 `--log` 时，日志里的 GiB 只保留两位小数，反推结果会有 0.01 GiB、几十个 token 的偏差，属于正常。
 
-## 7.2 启动前估算
+### 7.2 启动前估算
 
 ```bash
 # 当前通用双模型：分别计算 KV 与 GDN 状态
@@ -302,7 +302,7 @@ python3 sim_ledger.py --model qwen3-8b --total-gib 79.2 --act-gib 1.43 --nontorc
 
 粗估模式下，激活按 max_num_batched_tokens × hidden × 2 × 8 / tp 加 1,024 条 fp32 logits 估，非 torch 取 0.6 GiB，图取 0.5 GiB，总显存取标称的 99%。不校准时误差在 1% 左右；拿一次真实日志的三个数填进去，误差降到 0.02%。表中 2 × H100 一行是粗估模式，和第 6 章画板（按 1.43 / tp 校准激活）的 63.19 GiB 略有差别。
 
-## 7.3 对不上日志时
+### 7.3 对不上日志时
 
 1. 先对 `Available KV cache memory`。差得多，就用 `VLLM_LOGGING_LEVEL=DEBUG` 重启，从 `Memory profiling takes …` 那一行取 torch peak 和 consumed，分别填进 `--act-gib` 和 `--nontorch-gib`（consumed 减权重）[[25]](https://docs.vllm.ai/en/latest/usage/troubleshooting/)。
 2. KV 对得上而 token 对不上，说明每 token 字节数算错了。依次检查 `--kv-dtype`、模型是否带滑窗或混合层（第 7 章），以及 MLA 后端的块大小和对齐。
@@ -320,7 +320,7 @@ python3 sim_ledger.py --model qwen3-8b --total-gib 79.2 --act-gib 1.43 --nontorc
 
 账本算的是理论上限。下一篇 VLLM-03 开始压测：用 `vllm bench serve` 量出 TTFT、TPOT 和吞吐，看看实测离第 5 章那条带宽线到底有多远，以及差出来的那部分时间花在了哪里。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准。
 

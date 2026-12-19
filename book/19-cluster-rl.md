@@ -6,9 +6,9 @@
 >
 > **代码**：[19-cluster-rl](../19-cluster-rl)。sim_router.py 有 7 个场景：route / hot 在 4 或 8 台副本上比较轮询、vLLM 内置打分、P2C 和 sgl-router 的两种前缀感知模式。stale 逐层还原 `core_client.py` 应对过期快照的三道补丁。probe 用 01 章的启动时间线推演 kubelet 什么时候杀容器。sleep、nccl、pause 估算切换模型、广播权重和暂停的代价。15 个单测钉住打分门槛、扫描起点轮转、探针最晚被杀时间等结论。cluster.sh 是按段复制的命令清单，cluster_matrix.md 是两家源码行号对照表。全部只用 Python 标准库。
 
-# 导读：先给结论
+## 导读：先给结论
 
-## 副本预算按总权重与状态估算
+### 副本预算按总权重与状态估算
 
 集群入口改用双模型，容量规划按每副本总驻留权重、活跃序列的 GDN 状态和全注意力 KV 共同计算。MoE 激活参数少不能据此缩减模型副本的显存配置。
 
@@ -27,17 +27,17 @@ sleep/wake、权重同步和请求迁移应验证状态失效与重建，避免�
 9. **pause 三种模式各有代价**。wait 要等最长那条 rollout，模拟里 52.3 秒。abort 不等，重投要重新 prefill 150k token。keep 不等也不丢，但一条输出会跨两版权重。SGLang 对应 abort / retract / in_place。
 10. **NCCL 广播的下限是 rank 0 那张网卡**。DeepSeek-V3 FP8 共 671 GB，走 400G IB 至少 13.4 秒；同卡共置用 IPC 只传句柄。两家都用 [start, end) 版本段告诉训练端哪些 token 是哪一版权重生成的。
 
-# 第 1 章 两种拓扑：内置 LB 与独立 router
+## 第 1 章 两种拓扑：内置 LB 与独立 router
 
 ![vLLM 把负载均衡塞进 API server，SGLang 把它拆成独立的 router](assets/19-cluster-rl/fig-01.svg)
 
-## 1.1 vLLM：一个端口，内部打分
+### 1.1 vLLM：一个端口，内部打分
 
 vLLM 的数据并行部署只有一条命令：`vllm serve --data-parallel-size 4`。四个 engine core 各自管一份 KV 和调度，API server 进程里的 `DPLBAsyncMPClient` 负责把每条请求派给其中一个，对外只有一个端口[[1]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)。每个 engine 把自己的 waiting / running 队列长度报给 DP coordinator，coordinator 汇总后最快每 100 ms 广播一次快照（[coordinator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/coordinator.py) 152 行）。API server 成为瓶颈时，用 `--api-server-count` 横向扩，多个 API server 共享同一个端口，各自独立打分。
 
 多机时有三种起法。第一种手动：头节点 `--data-parallel-size-local 2` 跑 rank 0、1 和 API server，其余节点加 `--headless` 和 `--data-parallel-start-rank`，只跑 engine。第二种是 `--data-parallel-backend=ray`，一条命令拉起所有节点。第三种是 `--data-parallel-hybrid-lb`，每个节点起自己的 API server，只往本节点的 rank 派，节点之间交给上游 LB；它不能和 `--headless` 一起用[[1]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)。注意参数的作用范围：`--max-num-seqs` 按每个 rank 算，`--max-num-queued-reqs` 按整个服务算，所以后者要设成 dp × max-num-seqs 再加上想要的队列深度（文档 27–29 行）。
 
-## 1.2 SGLang：sgl-router 站在独立 engine 前面
+### 1.2 SGLang：sgl-router 站在独立 engine 前面
 
 SGLang 的做法是拆开：每个 `sglang.launch_server` 是独立服务，前面挂一个 Rust 写的 `sgl-router`[[2]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/README.md)。router 自己记录每个 worker 的在飞请求，engine 再把负载报告和 KV 事件推给它。K8s 上用 `--service-discovery --selector app=…` 自动发现 Pod；router 本身也能起多副本，用 `--kv-peer-selector` 从兄弟副本复制前缀树。
 
@@ -53,7 +53,7 @@ SGLang 的做法是拆开：每个 `sglang.launch_server` 是独立服务，前�
 
 [[1]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/src/config/cli.rs)
 
-# 第 2 章 vLLM 内置打分：看队列，KV 过半才罚
+## 第 2 章 vLLM 内置打分：看队列，KV 过半才罚
 
 ![vLLM 内置打分只看队列长度，KV 过半之后才给排队加罚分](assets/19-cluster-rl/fig-02.svg)
 
@@ -73,7 +73,7 @@ if waiting[i] > 0:
 
 SGLang 侧，不开 cache_aware 时默认策略要看是否加 `--chat-routing reorg`：不加是 round_robin，加了是 power_of_two，随机挑两台取负载低的那台；prefill 和普通 engine 依次比较估计的 prefill 排队时间、待算的未命中 token、waiting、running、在飞数，decode engine 比较 waiting、running 和 KV 使用率[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/src/config/cli.rs)。P2C 是负载均衡里的经典做法，每次只比较两台，避免所有路由同时扑向同一台“最空”的机器。
 
-# 第 3 章：100 ms 的快照窗口
+## 第 3 章：100 ms 的快照窗口
 
 ![100 ms 快照窗口里的突发，全靠本地计数和 inflight 下限摊开](assets/19-cluster-rl/fig-03.svg)
 
@@ -101,17 +101,17 @@ SGLang 侧，不开 cache_aware 时默认策略要看是否加 `--chat-routing r
 
 100 ms 只比理想情况多 12 ms，补丁基本把快照延迟吃掉了。间隔拉到 1 秒，p50 差将近一倍：inflight 下限只反映自己派的量，别的 API server 派出的和 engine 实际排队的都要等快照。SGLang 的 router 在每个 worker 上自己记在飞请求，engine 另外推送负载报告；冷前缀突发时还有 `--cache-pending-prefix-ttl-ms`：共享同一个冷前缀的一串请求先粘在同一个 worker 上，直到它的 KV 事件到达[[2]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/README.md)。两家用的是同一个思路：路由要立刻记住自己的决定，不能只等下游汇报。
 
-# 第 4 章 前缀感知路由：省下来的是 prefill
+## 第 4 章 前缀感知路由：省下来的是 prefill
 
 ![前缀感知把命中率从 67% 提到 89%，要算的 prefill 少 68%](assets/19-cluster-rl/fig-04.svg)
 
-## 4.1 cache_aware 的选路规则
+### 4.1 cache_aware 的选路规则
 
 sgl-router 的 `--policy cache_aware` 先拿到 prompt 在每个 worker 上能命中的最长前缀，来源可以是外部 KV indexer，也可以是 router 本地维护的 radix 树。命中至少 `--cache-affinity-min-matched-tokens`（默认 1024），可选再加一个占 prompt 比例的门槛，过了门槛的 worker 按命中长度降序、负载升序排，第一名是首选[[2]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/README.md)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/src/policies/cache_aware.rs)。首选没过准入（在飞数、排队数、KV 使用率等上限），或者没有任何 worker 过门槛，就退回 power_of_two。它只用于普通和 prefill 组，需要 tokenizer。
 
 这就是 08 章前缀缓存在集群层面的延伸：单机上 RadixAttention 或 APC 只管一台机器内的复用，副本一多，同一个前缀落到哪台机器决定了它能不能被复用。只看队列的路由会把同一个前缀轮流派到每台副本，每台都要算一遍、存一份。
 
-## 4.2 模拟结果
+### 4.2 模拟结果
 
 模拟器按 01、09 章实测的量级设定每台副本的 prefill 和 decode 速度，KV 容量 399k token，前缀缓存 LRU 淘汰。负载是 128 个共享前缀（系统提示词、few-shot 模板、长文档），长度 3009–7941 token，按 Zipf 0.8 分布，合计 709k，比单台副本装得下的多。vLLM 打分每 100 ms 拿一次快照，prefer 和 balanced 的参数用 sgl-router 默认值。
 
@@ -143,7 +143,7 @@ P2C                      68.6%       47ms      755ms     80.7ms      1.02       
 
 业界数字方向一致。vLLM Router 博客报告，Llama-3.1-8B 8P/8D 下吞吐比 llm-d 高 25%，比 K8s 原生负载均衡高 100%[[3]](https://vllm.ai/blog/2025-12-13-vllm-router-release)；AIBrix 也把前缀感知路由列为控制面的核心组件[[8]](https://arxiv.org/abs/2504.03648)。具体幅度取决于前缀的复用程度和总量与单机容量的比例：前缀总量远小于单机 KV 时，随便怎么路由都能全命中；前缀合计超过单机容量、又能被多台合起来装下时，前缀感知路由的收益最大。
 
-# 第 5 章 热点前缀：prefer 与 balanced
+## 第 5 章 热点前缀：prefer 与 balanced
 
 ![一个前缀占一半流量时，prefer 把它全压在一台上](assets/19-cluster-rl/fig-05.svg)
 
@@ -164,11 +164,11 @@ balanced 再随机抽一台备选，只有首选的负载同时超过“备选 �
 
 有两点要注意。第一，balanced 的两个条件是“且”的关系：factor 防止在小负载下来回抖动，gap 防止在负载都很高时因为一点差距就放弃缓存。第二，balanced 并不是总优于 prefer：在第 4 章没有热点的负载下，balanced 的 TPOT p99 是 41.5 ms，比 prefer 的 25.2 ms 差，因为它更早放弃了缓存。热点明显时选 balanced，前缀分布平坦时 prefer 更好。vLLM 内置 LB 没有亲和，也就没有这一层权衡；要用就得接外部路由。
 
-# 第 6 章 K8s：探针时间和编译缓存
+## 第 6 章 K8s：探针时间和编译缓存
 
 ![vLLM 文档里的 liveness 示例，第 80 秒就会杀掉要 84 秒才起来的 8B](assets/19-cluster-rl/fig-06.svg)
 
-## 6.1 kubelet 什么时候杀容器
+### 6.1 kubelet 什么时候杀容器
 
 K8s 的 liveness 探针默认 `initialDelaySeconds 0`、`periodSeconds 10`、`failureThreshold 3`、`timeoutSeconds 1`，连续失败 failureThreshold 次才判定失败[[9]](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)。所以容器最晚在 initialDelay + (failureThreshold − 1) × period 被杀：默认配置下第 20 秒。被杀之后按指数退避重启，10 秒起翻倍，封顶 300 秒，这就是 CrashLoopBackOff[[10]](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/)。
 
@@ -184,7 +184,7 @@ vLLM 的 K8s 文档示例里，liveness 设了 `initialDelaySeconds: 60`、`peri
 70B TP4，编译缓存在卷上                      CrashLoop（重启 9 次）     CrashLoop（重启 9 次）                  97 s
 ```
 
-## 6.2 编译缓存放在哪
+### 6.2 编译缓存放在哪
 
 第二行的差别只在于编译缓存的位置。vLLM 把 torch.compile 的产物写到 `VLLM_CACHE_ROOT/torch_compile_cache/<hash>`，默认 `~/.cache/vllm`（[backends.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/compilation/backends.py) 1096 行）。默认位置在容器的可写层里，容器被杀后可写层丢失，下次又是冷启动，又在第 80 秒被杀，循环往复。把 `VLLM_CACHE_ROOT` 挂到 emptyDir 上：emptyDir 的生命周期跟 Pod 走，容器崩溃不影响里面的数据[[12]](https://kubernetes.io/docs/concepts/storage/volumes/)。按上面的示意时间线推：第一次在第 80 秒被杀时缓存已在第 67 秒写完，第二次约 43 秒起来，合计约 133 秒、重启 1 次。这两个数是按假设推的算例，不是实测重启耗时。
 
@@ -203,7 +203,7 @@ python3 -m unittest test_deployment -v
 
 vLLM 文档的故障排查一节列了探针太紧的两个症状：容器日志里有 “KeyboardInterrupt: terminated”，`kubectl get events` 里有 “failed startup probe, will be restarted”。它建议先去掉探针测一次真实启动时间，再定 failureThreshold[[11]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/deployment/k8s.md)。完整的 Deployment 在 `cluster.sh k8s-yaml`。SGLang 侧没有对应的官方探针建议，但 torch.compile 和 CUDA graph 捕获同样耗时，道理相同。生产上也可以直接用 production-stack 的 Helm chart[[13]](https://github.com/vllm-project/production-stack) 或 llm-d[[4]](https://github.com/llm-d/llm-d)，它们已经配好了探针和缓存卷，但上线前仍要按自己的模型核对一遍启动时间。
 
-# 第 7 章 sleep mode：不重启进程腾出显存
+## 第 7 章 sleep mode：不重启进程腾出显存
 
 ![sleep level 1 换一次模型 1.6 秒，重启进程要 43–84 秒](assets/19-cluster-rl/fig-07.svg)
 
@@ -236,7 +236,7 @@ Qwen3-8B（16.4 GB 权重）每次切换：
 
 SGLang 的对应是 `--enable-memory-saver` 加 `POST /release_memory_occupation {"tags": ["kv_cache", "weights"]}` 和 `/resume_memory_occupation`。底层用 torch_memory_saver 保留虚拟地址，CUDA graph 回放时地址不变，不用重新捕获。文档要求调用时引擎空闲，没有在飞请求；释放 KV 时会 flush 缓存[[16]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/sglang_for_rl.mdx)。vLLM 的 `EngineCore.sleep` 则先自己暂停调度器（[core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 1019–1060 行），level 0 加 `mode=keep` 时保留请求，唤醒后重算。
 
-# 第 8 章 RL 权重同步：四个端点
+## 第 8 章 RL 权重同步：四个端点
 
 ![vLLM 换一次权重要走四个端点，失败了 /health 照样返回 200](assets/19-cluster-rl/fig-08.svg)
 
@@ -249,7 +249,7 @@ RL 训练每走一步，推理端的 rollout 模型就要换成新权重。最�
 
 外面再包一层 `/pause` 和 `/resume`。端点定义都在 [api_router.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/rl/online/api_router.py)，需要 `VLLM_SERVER_DEV_MODE=1` 和 `--weight-transfer-config`。训练端可以不装 vLLM，只用 PyTorch 和 HTTP 客户端按文档的线协议说话，这样训练和推理可以各自升级[[18]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/README.md)。
 
-## 8.1 NCCL 后端的握手
+### 8.1 NCCL 后端的握手
 
 NCCL 后端里训练端是 rank 0，负责广播。init 时训练端自己生成 `ncclUniqueId`，base64 后放进请求体。`world_size` = 训练端广播的 rank 数 + `GET /get_world_size` 的返回值（推理端 TP × PP × DP）。worker 的 rank = `rank_offset + dp_index × TP × PP + rank`[[19]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/nccl.md)。几个容易踩的坑都写在文档里：
 
@@ -267,13 +267,13 @@ curl -s -X POST "$VLLM/finish_weight_update" -H 'Content-Type: application/json'
 curl -s -X POST "$VLLM/resume"
 ```
 
-## 8.2 失败了 /health 还是 200
+### 8.2 失败了 /health 还是 200
 
 README 有一条警告：`/update_weights` 失败时模型停在半更新状态，`/health` 仍然返回 200，`/finish_weight_update` 会被拒绝；再生成之前必须重走一遍完整的 start、update、finish 流程[[18]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/README.md)。这意味着不能拿健康检查判断权重同步是否成功，训练端要自己检查每个端点的返回，失败就重来，同时用 `/weight_info` 核对当前提交的版本号。
 
 SGLang 的对应有三条路：`/update_weights_from_disk`、`/update_weights_from_tensor`（共置，共享张量）、`/init_weights_update_group` + `/update_weights_from_distributed`（NCCL 组广播）。后两种必须包在 `/begin_weight_update` 和 `/end_weight_update` 之间，`end` 时统一跑量化层的后处理，一次 refit 只付一次后处理的代价；会话外调用、重复 begin、没有 begin 就 end，都返回 `success: false`，权重不动[[16]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/sglang_for_rl.mdx)。两家的结构基本一样：一个会话包住多次传输，结束时做一次后处理。
 
-# 第 9 章：pause 的三种模式
+## 第 9 章：pause 的三种模式
 
 ![wait 模式换权重前要等 52 秒，等的是最长那条 rollout](assets/19-cluster-rl/fig-09.svg)
 
@@ -306,7 +306,7 @@ keep 的代价不在时间上：一条输出的前半段是旧权重采样的，
 
 SGLang 的 `/pause_generation` 也是三种：abort（默认，waiting 和 running 的请求全部返回）、retract（running 退回 waiting，KV 可以 flush 之后重算）、in_place（请求状态不动，依赖 KV 继续，之后的 `flush_cache` 会失败）[[16]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/sglang_for_rl.mdx)。retract 对应 vLLM 的 keep 加清缓存，in_place 对应 keep 不清缓存。恢复用 `/continue_generation`。
 
-# 第 10 章 传输后端：瓶颈在 rank 0 的网卡
+## 第 10 章 传输后端：瓶颈在 rank 0 的网卡
 
 ![全量权重都要穿过训练端 rank 0 的一张网卡，671 GB 走 400G IB 至少 13 秒](assets/19-cluster-rl/fig-10.svg)
 
@@ -335,7 +335,7 @@ DeepSeek-V3 FP8           671GB         625                    1.92 s           
 
 sharded_rdt 正是为了绕开 rank 0 瓶颈：每个推理 worker 直接从持有对应分片的训练 rank 拉，用不着一个点往外广播全量。vLLM 博客把 `WeightTransferEngine` 设计成可插拔的，新后端实现同一组接口即可[[17]](https://vllm.ai/blog/2026-05-28-native-rl-apis)。SGLang 的分布式更新同样是训练端在 TP rank 0 上汇总后广播给 rollout 组，每个 rollout TP 分片只加载自己需要的参数；共置场景用 `update_weights_from_tensor`[[16]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/sglang_for_rl.mdx)。
 
-# 第 11 章 版本段：一条输出跨两版权重
+## 第 11 章 版本段：一条输出跨两版权重
 
 ![keep 模式下一条 rollout 跨两版权重，两家都用 (start, end) 版本段标出](assets/19-cluster-rl/fig-11.svg)
 
@@ -354,9 +354,9 @@ SGLang 的格式几乎一样，`meta_info.weight_versions`，文档的例子是 
 
 数据并行时还有一处容易漏：用 vLLM 内置 LB（ray 后端）时，pause、resume 一次调用就覆盖所有 DP rank；用外部 LB 时，前面是多个独立的 vLLM 实例，pause、resume 和设版本号都要对每个实例分别调[[20]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/async_rl.md)。漏掉一台，那台会继续用旧权重生成、打旧标签。SGLang 在 router 后面的每个 engine 同样要分别调。
 
-# 第 12 章：动手
+## 第 12 章：动手
 
-## 12.1 先跑模拟器，再上真机
+### 12.1 先跑模拟器，再上真机
 
 ```bash
 # 在 19-cluster-rl 目录执行
@@ -371,7 +371,7 @@ MODEL_PROFILE=dense TP=2 bash cluster.sh k8s-yaml
 
 验收时保存各 rank 的请求量、全注意力 KV 与 GDN 状态占用，按同一负载比较路由分布。启动探针窗口依据实际冷启动分布、下载及编译波动制定，不能把一次启动时间乘 1.5 当作充分保证。sleep/wake 需核对释放与恢复的资源、固定提示输出和状态重建；权重更新还需核对请求暂停、版本标签和旧缓存失效。以上双模型路径尚无新增 GPU 验证。
 
-## 12.2 源码阅读顺序
+### 12.2 源码阅读顺序
 
 依序阅读：[core_client.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core_client.py) 1730–1830 行（DPLBAsyncMPClient 的打分）；[coordinator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/coordinator.py)（快照）；[api_router.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/rl/online/api_router.py)（RL 端点）；[core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 938–972、1019–1060、2238–2290 行（清缓存、sleep、pause）。文档读 DP 部署、sleep mode、async RL 和 weight transfer 四篇[[1]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)[[14]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/features/sleep_mode.md)[[20]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/async_rl.md)[[18]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/README.md)。SGLang 读 `sgl-router/README.md`、`src/policies/cache_aware.rs` 和 SGLang for RL 文档。行号都在 cluster_matrix.md。
 
@@ -383,7 +383,7 @@ MODEL_PROFILE=dense TP=2 bash cluster.sh k8s-yaml
 > - K8s 上用 startupProbe 兜启动，窗口按实测启动时间定；liveness 只管卡死。
 > - `VLLM_CACHE_ROOT` 挂 emptyDir 或 PVC，HF 缓存挂 PVC，`/dev/shm` 挂 Memory emptyDir。
 > - sleep level 1 先算主机内存够不够；level 2 唤醒后要 `reload_weights`，前缀缓存要重新预热。
-> - dev 端点（sleep、pause、权重同步）只在内网开 `VLLM_SERVER_DEV_MODE=1`，不暴露给用户。
+> - dev 端点（sleep、pause、权重同步）只在集群私网开 `VLLM_SERVER_DEV_MODE=1`，不暴露给用户。
 > - 权重同步失败后 `/health` 仍是 200，训练端检查每个端点的返回，失败重走 start、update、finish 流程，用 `/weight_info` 核对版本。
 > - NCCL init 和 update_weights 要后台发；packed 两端各留 2 GiB 显存。
 > - wait 模式的等待由最长 rollout 决定；keep 模式要用 `return_weight_versions` 拿版本段。
@@ -393,7 +393,7 @@ MODEL_PROFILE=dense TP=2 bash cluster.sh k8s-yaml
 
 > 💡 **2026-12 万亿 RL 基础设施前沿对照（Forge V2.0 + AFlow）**：MiniMax-M4 报告 §6.4 展示了 2.74T 多模态模型在 28 专家 RL + MOPD 阶段的几项关键系统设计，可与本章 vLLM Sleep Mode / 权重传输接口对照阅读：推理侧采用 EPD 分离与 **5–10 秒原地 P/D 热切换**、预测式 rollout 调度（较固定配比 +51%、较响应式 +13%）及 Fast MegaEngine 半异步长尾通道（P90 过期度降 37%、P99 降 68%）；多教师切换利用所有专家同源于基础 SFT 权重的特点，采用 **Delta 专家热切换**（增量仅 1%–10%，3T 模型切换 <10 秒）；外层由 **AFlow** 提供零侵入 OpenAI/Anthropic 协议网关接入真实 Agent 工具链[[23]](https://arxiv.org/abs/2612.11484)。
 
-# 参考文献
+## 参考文献
 
 按正文首次引用顺序编号，资料截至 2026 年 10 月底。源码以 vllm-project/vllm 主干提交 0d6f92a（2026 年 10 月 29 日）和 v0.32.0 发行版为准；SGLang 对照以 sgl-project/sglang 主干 8fabf5e 为准。
 
