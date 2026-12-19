@@ -6,7 +6,7 @@
 >
 > **代码**：[13-speculative](../13-speculative)。sim_spec.py 有 7 个场景：期望接受长度与加速比、H100 上 batch 与最优 k 的关系、逐行移植 `_set_cudagraph_sizes` 的 CUDA Graph 尺寸、逐行移植 `ngram_proposer.py` 的 KMP 匹配、Dynamic SD 查表与 SGLang adaptive 状态机、两边的指标口径、两边的参数对照。sim_rejection.py 有 5 个场景，在一条 V=4 的马尔可夫链上，用 Monte Carlo 比较 vLLM 的 standard / block / synthetic / FLy 和 SGLang 的 target-only 是否无损。17 个单测钉住闭式解、KMP 对暴力解、源码注释里的尺寸个数和各规则的 TV。spec_matrix.md 是源码行号表，serve_spec.sh 是一张 H100 上的十种起法加四种 SGLang 对照。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 草稿头不能跨基座沿用
 
@@ -16,17 +16,17 @@
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **α 定天花板，草稿成本定最优 k。**每个草稿 token 独立以 α 被接受时，一轮期望产出 (1-α^(k+1))/(1-α) 个 token，k 再大也越不过 1/(1-α)。α=0.8 时 EAGLE 量级的草稿头（一步成本是目标的 5%）最多 3.09x，最优 k=8；1B 配 8B 的小草稿模型 2.11x，最优 k=5。论文里 2 到 3 倍的数，基本都是 α 不低于 0.7、batch=1 测出来的。
-2. **一步投机在 vLLM 里只多了三件事。**调度器每个请求多预留 1+k+lookahead 个 KV 槽。提议器在目标模型前向之后跑 k 步草稿。验证后按被拒个数把 `num_computed_tokens` 回退，被拒位置的 KV 下一步直接覆盖，不需要释放块。
-3. **batch 越大，最优 k 越小，最后变成不该开。**验证 1+k 个 token “几乎免费”只在带宽瓶颈区成立。打折扣的 H100 模型里，α=0.75 时最优 k 从 batch 1 的 5 掉到 256 的 2；α=0.6、256 并发时最优 k=1，k=7 只有不开投机的 0.70。
-4. **CUDA Graph 的上限按 token 算。**默认 capture 上限 512 个 token，开投机后每个请求一步占 1+k 个，k=3 时 FULL decode 图只罩得住 128 并发，k=7 是 64，k=15 是 32。超出部分不报错，只是这一步退回 PIECEWISE 或 eager。
-5. **n-gram 只在“会抄前文”的负载上赚钱，默认配置还很保守。**不写窗口时 min = max = 5；只写 `prompt_lookup_max` 时 min 也等于它，和 docstring 写的“默认 1”不一样。模拟流里抄写率 0.9 时链式 k=8 每步 2.79 个 token，min=max=5 只有 1.83。
-6. **vLLM 按 batch 查静态表调 k，SGLang 按接受长度在线调。**`num_speculative_tokens_per_batch_size` 只看并发，α 从 0.9 掉到 0.4 时不会动；SGLang 的 `--speculative-adaptive` 每个 BS 档一个 EMA 状态机，跟着接受长度升降步数，但只支持 topk=1。
-7. **拒绝采样无损，跟草稿怎么采无关；草稿采样方式决定的是接受率。**vLLM 默认 `draft_sample_method=greedy`，接受率是 p(草稿 token)；改成 probabilistic，接受率变成 Σmin(p,q)。模拟里四个上下文 greedy 是 0.17/0.16/0.29/0.78，probabilistic 是 0.71/0.59/0.75/0.63，每轮 token 从 1.443 涨到 2.427，两者的 TV 都在噪声底以内。
-8. **块验证只在 probabilistic 草稿下有用。**Sun 等人证明块验证不会比逐 token 验证差。模拟里 probabilistic 草稿多产出 7.7%，greedy 草稿只多 0.1%。vLLM 的 `block` 只有 Model Runner V2 认。
-9. **有损规则拿分布换长度，要当成产品决策来做。**SGLang 把 `--speculative-accept-threshold-acc` 调到 0.3，每轮 token 多 82%，前 3 个 token 联合分布的 TV 涨到 0.61，是噪声底的 51 倍。vLLM 的 FLy 用熵门限和确认窗口约束偏差，文档里 40 组主配置全部快于 standard，质量保留不低于 97.9%。
+1. **α 定天花板，草稿成本定最优 k**。每个草稿 token 独立以 α 被接受时，一轮期望产出 (1-α^(k+1))/(1-α) 个 token，k 再大也越不过 1/(1-α)。α=0.8 时 EAGLE 量级的草稿头（一步成本是目标的 5%）最多 3.09x，最优 k=8；1B 配 8B 的小草稿模型 2.11x，最优 k=5。论文里 2 到 3 倍的数，基本都是 α 不低于 0.7、batch=1 测出来的。
+2. **一步投机在 vLLM 里只多了三件事**。调度器每个请求多预留 1+k+lookahead 个 KV 槽。提议器在目标模型前向之后跑 k 步草稿。验证后按被拒个数把 `num_computed_tokens` 回退，被拒位置的 KV 下一步直接覆盖，不需要释放块。
+3. **batch 越大，最优 k 越小，最后变成不该开**。验证 1+k 个 token “几乎免费”只在带宽瓶颈区成立。打折扣的 H100 模型里，α=0.75 时最优 k 从 batch 1 的 5 掉到 256 的 2；α=0.6、256 并发时最优 k=1，k=7 只有不开投机的 0.70。
+4. **CUDA Graph 的上限按 token 算**。默认 capture 上限 512 个 token，开投机后每个请求一步占 1+k 个，k=3 时 FULL decode 图只罩得住 128 并发，k=7 是 64，k=15 是 32。超出部分不报错，只是这一步退回 PIECEWISE 或 eager。
+5. **n-gram 只在“会抄前文”的负载上赚钱，默认配置还很保守**。不写窗口时 min = max = 5；只写 `prompt_lookup_max` 时 min 也等于它，和 docstring 写的“默认 1”不一样。模拟流里抄写率 0.9 时链式 k=8 每步 2.79 个 token，min=max=5 只有 1.83。
+6. **vLLM 按 batch 查静态表调 k，SGLang 按接受长度在线调**。`num_speculative_tokens_per_batch_size` 只看并发，α 从 0.9 掉到 0.4 时不会动；SGLang 的 `--speculative-adaptive` 每个 BS 档一个 EMA 状态机，跟着接受长度升降步数，但只支持 topk=1。
+7. **拒绝采样无损，跟草稿怎么采无关；草稿采样方式决定的是接受率**。vLLM 默认 `draft_sample_method=greedy`，接受率是 p(草稿 token)；改成 probabilistic，接受率变成 Σmin(p,q)。模拟里四个上下文 greedy 是 0.17/0.16/0.29/0.78，probabilistic 是 0.71/0.59/0.75/0.63，每轮 token 从 1.443 涨到 2.427，两者的 TV 都在噪声底以内。
+8. **块验证只在 probabilistic 草稿下有用**。Sun 等人证明块验证不会比逐 token 验证差。模拟里 probabilistic 草稿多产出 7.7%，greedy 草稿只多 0.1%。vLLM 的 `block` 只有 Model Runner V2 认。
+9. **有损规则拿分布换长度，要当成产品决策来做**。SGLang 把 `--speculative-accept-threshold-acc` 调到 0.3，每轮 token 多 82%，前 3 个 token 联合分布的 TV 涨到 0.61，是噪声底的 51 倍。vLLM 的 FLy 用熵门限和确认窗口约束偏差，文档里 40 组主配置全部快于 standard，质量保留不低于 97.9%。
 
-# 第 1 章 · 先算账：α、k 和草稿成本
+# 第 1 章 先算账：α、k 和草稿成本
 
 ![α 定天花板，草稿成本定最优 k：EAGLE 头在 α=0.8 时最多 3.09x](assets/13-speculative/fig-01.svg)
 
@@ -73,7 +73,7 @@ c=0 时 E 随 k 单调增，最优 k 永远是上限，表里 n-gram 的“k=16�
 
 vLLM 文档开头就把适用范围写成了“medium-to-low QPS、memory-bound workloads”，方法表里 EAGLE、MTP 在低 QPS 下标“High gain”，n-gram 和 suffix 标“Low to medium gain”[[4]](https://docs.vllm.ai/en/latest/features/speculative_decoding/)。这张表是定性的，上面的公式给出了量级：同样 α，草稿越便宜，最优 k 越大，能逼近的上限越高。但这还没算 batch，batch=1 的结论放到线上会差很多。
 
-# 第 2 章 · 一步投机在 vLLM 里怎么走
+# 第 2 章：vLLM 中一步投机的完整流程
 
 ![一步投机 = 预留 1+k+lookahead 个槽、草稿 k 步、目标 1 次验证、按拒绝数回退](assets/13-speculative/fig-02.svg)
 
@@ -123,11 +123,11 @@ vLLM 的 `method` 字段在 [speculative.py](https://github.com/vllm-project/vll
 
 被拒位置的 KV 已经写进了块里，但它们落在新的 `num_computed_tokens` 之后，下一步重新调度时，新的 token 会写到同样的槽位上，把它们覆盖掉。这一点和 PagedAttention 的设计是配合好的：块只按“已计算到哪”来解读，块里多写的内容不需要擦掉[[14]](https://arxiv.org/abs/2309.06180)。所以拒绝不触发块的分配和释放，开销只有那几个被浪费的 FLOP。
 
-# 第 3 章 · batch 变大以后：最优 k 往下掉
+# 第 3 章 batch 变大以后：最优 k 往下掉
 
 ![batch 越大最优 k 越小：α=0.6、256 并发时 k≥5 比不开投机还慢](assets/13-speculative/fig-03.svg)
 
-## 3.1 验证为什么不再免费
+## 3.1 大 batch 下验证开销的显现
 
 第 1 章的公式默认“验证 1+k 个 token 和验证 1 个 token 一样快”。这在 batch=1 时成立：Llama-3.1-8B 一步要读 16 GB 权重，H100 上约 4.86 ms，而 4 个 token 的计算量只要 0.07 ms。batch 变大后，一次前向要处理 batch×(1+k) 个 token，计算项按这个数线性涨，权重读取不变。H100 的拐点约 295 FLOP/B，只读权重时一次前向大约要 295 个 token 才吃满算力[[15]](https://arxiv.org/abs/2402.16363)。batch=64、k=3 时验证就是 256 个 token，已经贴着拐点。
 
@@ -181,7 +181,7 @@ vLLM 的 `method` 字段在 [speculative.py](https://github.com/vllm-project/vll
 
 理想 roofline 下（第一张表），8B 模型到 256 并发仍是带宽瓶颈，最优 k 只从 7 掉到 5，这是上界。实际大 batch decode 拿不到峰值算力，打折扣以后（带宽 80%、算力 35%、每个草稿步固定 0.3 ms）情况就不一样了：α=0.75 时最优 k 按 batch 1、16、32、64、128、256 依次是 5、5、4、3、2、2；α=0.6 时 256 并发最优 k=1，k 不小于 5 就比不开投机慢，k=7 只有 0.70。
 
-## 3.2 线上数据和论文怎么说
+## 3.2 线上实测与论文结论
 
 vLLM 2024 年的博客给过一组真机数据：Llama3-70B 在 4 张 H100 上，QPS=1 时 ShareGPT 用小草稿模型快 1.5 倍，CNN/DailyMail 用 n-gram 快 2.8 倍；QPS 拉高以后两者分别变成 1.4 倍和 1.8 倍的减速[[16]](https://vllm.ai/blog/2024-10-17-spec-decode)。动态投机的文档把原因写得很直接：batch 变大后“effective BS becomes BS\*K”，越过临界 batch 就拖慢 TPOT[[17]](https://docs.vllm.ai/en/latest/features/speculative_decoding/dynamic_speculative_decoding/)。
 
@@ -189,7 +189,7 @@ MagicDec 是反方向的证据。它指出长上下文下 decode 的瓶颈从权
 
 落到操作上，规律是：先用 batch=1 测出 α 和最优 k，再按线上的并发分布压一遍 1、16、64、256，找到投机开始变成负收益的并发，再决定用固定的小 k 还是第 6 章的动态 k。
 
-# 第 4 章 · CUDA Graph：开投机以后罩得住多少并发
+# 第 4 章 CUDA Graph：开投机以后罩得住多少并发
 
 ![CUDA Graph 上限按 token 算：k=3 时 FULL decode 图只罩得住 128 并发](assets/13-speculative/fig-04.svg)
 
@@ -236,7 +236,7 @@ V1 model runner 下，FULL decode 图要求每个请求的 query 长度都等于
 
 动态 k 在 MRV1 下有一个代价：每步的 query 长度会变，FULL 图没法复用，[vllm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py) 1084–1100 行直接把 `cudagraph_mode` 从 FULL 降成 PIECEWISE，并打一条 WARNING 建议改用 `VLLM_USE_V2_MODEL_RUNNER=1`。MRV2 是这个提交上的默认 runner，只有遇到它不支持的特性（suffix、custom_class、EAGLE 的 parallel_drafting、异构词表草稿）才回退到 V1，启动日志会写原因。
 
-# 第 5 章 · n-gram 和 SuffixDecoding：不训练的草稿
+# 第 5 章 n-gram 和 SuffixDecoding：不训练的草稿
 
 ![n-gram 只在“会抄前文”时赚钱：抄写率 0.9 时树形 3.02，随机流 1.00](assets/13-speculative/fig-05.svg)
 
@@ -284,7 +284,7 @@ vLLM 的 ngram 是链：一条草稿 k 个 token，没有树注意力。SGLang �
 
 SuffixDecoding 在 n-gram 上走了两步：匹配范围从当前请求扩展到所有历史请求的输出，用后缀树组织；每个候选按出现频率打分，草稿深度按匹配的置信度动态决定。它针对的是 agent 类负载，同一个工作流反复生成结构相似的内容，论文在 SWE-Bench 和 Text-to-SQL 上最高 5.3 倍，比 EAGLE-2/3 快 2.8 倍[[21]](https://arxiv.org/abs/2411.04975)。vLLM 通过 arctic-inference 接入（`method: suffix`，要求 arctic-inference==0.1.1），树深度默认 24，k 不写时取树深度，文档建议 k 设到 16 以上[[11]](https://docs.vllm.ai/en/latest/features/speculative_decoding/suffix/)。它不在 MRV2 的支持列表里，开了就会回退 V1 runner。
 
-# 第 6 章 · 按负载调 k：静态表、EMA 和自适应验证
+# 第 6 章 按负载调 k：静态表、EMA 和自适应验证
 
 ![vLLM 按 batch 查静态表，SGLang 按接受长度走 EMA：α 掉到 0.4 时只有后者会降 k](assets/13-speculative/fig-06.svg)
 
@@ -307,7 +307,7 @@ SuffixDecoding 在 n-gram 上走了两步：匹配范围从当前请求扩展到
 
 三条规则：第一档必须从 1 开始，区间不能重叠，k 不能是负数。空档和尾部沿用前一档，每一档的 k 都被 `num_speculative_tokens` 截顶，所以表里写 7 而全局 k=5 时，实际只有 5。限制也有两条：DP 大于 1 时每个 rank 各自调度，可能选出不同的 k，导致集合通信不一致，vLLM 会自动关掉动态 k；MRV1 下会把 FULL CUDA Graph 降成 PIECEWISE（第 4 章）。
 
-**主干补充：Dense DP 可以按本地负载调 k。**上段限制保留为 0d6f92a 基线说明。2026 年 11 月 13 日合入的 2b635e9 将动态投机的 DP 限制收窄到 MoE：DP 大于 1 时，配置识别为非 MoE 的模型保留分档表，各 rank 按自己的 batch 选 k；MoE 仍清空 `num_speculative_tokens_per_batch_size`，回退到固定的 `num_speculative_tokens`，避免不同 k 使集合通信失配[[[[Spec Decode] Keep dynamic speculative decoding for dense models with DP]]](https://github.com/vllm-project/vllm/pull/67005)。这项门控以 `model_config.is_moe` 为准；模型配置缺失时仍保守禁用[[VllmConfig：动态投机与数据并行门控]](https://github.com/vllm-project/vllm/blob/2b635e9014c3914b3e881e02ee88b4ddc4d6989d/vllm/config/vllm.py)。本次仅核对源码并执行门控桩对象检查，未验证两种 Qwen 示例的投机适配、通信正确性或吞吐。
+**主干补充：Dense DP 可以按本地负载调 k**。上段限制保留为 0d6f92a 基线说明。2026 年 11 月 13 日合入的 2b635e9 将动态投机的 DP 限制收窄到 MoE：DP 大于 1 时，配置识别为非 MoE 的模型保留分档表，各 rank 按自己的 batch 选 k；MoE 仍清空 `num_speculative_tokens_per_batch_size`，回退到固定的 `num_speculative_tokens`，避免不同 k 使集合通信失配[[[[Spec Decode] Keep dynamic speculative decoding for dense models with DP]]](https://github.com/vllm-project/vllm/pull/67005)。这项门控以 `model_config.is_moe` 为准；模型配置缺失时仍保守禁用[[VllmConfig：动态投机与数据并行门控]](https://github.com/vllm-project/vllm/blob/2b635e9014c3914b3e881e02ee88b4ddc4d6989d/vllm/config/vllm.py)。本次仅核对源码并执行门控桩对象检查，未验证两种 Qwen 示例的投机适配、通信正确性或吞吐。
 
 ## 6.2 SGLang 的 EMA 状态机
 
@@ -366,7 +366,7 @@ Dynamic SD 和 SGLang adaptive 都是整个 batch 用同一个 k。vLLM 的 `ena
 
 置信度有两个来源：DSpark checkpoint 自带训练好的置信度头；其他草稿用一个小的 logistic 模型从草稿 logits 估计，服务时用验证结果在线校准。限制不少：要求 FULL CUDA Graph，只在 MRV2 上有，不支持 LoRA 和流水线并行；没有置信度头时不能开 `use_local_argmax_reduction`（[speculative.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/speculative.py) 1796 行会报 ValueError），因为估计器需要完整的草稿 logits。还要注意口径不一致：文档写支持 EAGLE、MTP、DFlash、DSpark 和草稿模型，配置字段的 docstring（613 行）和方法总表都写“currently DSpark only”。用之前在自己的版本上起一次服务确认。
 
-# 第 7 章 · 拒绝采样：为什么输出分布不变
+# 第 7 章 拒绝采样：输出分布保持无损的原理
 
 ![无损规则的偏差都落在噪声底以内，有损规则是噪声底的 9 到 27 倍](assets/13-speculative/fig-07.svg)
 
@@ -374,7 +374,7 @@ Dynamic SD 和 SGLang adaptive 都是整个 batch 用同一个 k。vLLM 的 `ena
 
 设目标模型在某个位置的分布是 p，草稿是 q，草稿采出 x。以 min(1, p(x)/q(x)) 的概率接受 x。拒绝时从归一化的 max(p-q, 0) 里重采一个，这一轮到此结束。k 个全接受时再从目标的下一个位置采一个 bonus token。Leviathan 等人证明，这样得到的每个 token 的分布严格等于 p[[1]](https://arxiv.org/abs/2211.17192)。直觉是：q 比 p 大的地方草稿采多了，按比例退回；q 比 p 小的地方草稿采少了，由残差补上。
 
-## 7.2 模拟器怎么判断“无损”
+## 7.2 模拟器对“无损”的判定标准
 
 sim_rejection.py 在一条 V=4 的马尔可夫链上，给目标和草稿各一张转移表，k=3，每种规则生成 6 万条序列，统计前 3 个 token 的联合分布（64 种结果），和精确的目标分布算 TV 距离。同样条数直接从目标采样，TV 也不是 0，这个值是有限样本的噪声底，0.0120。TV 落在噪声底的 1 到 2 倍以内，就是和直接采样分不出来。
 
@@ -403,7 +403,7 @@ sim_rejection.py 在一条 V=4 的马尔可夫链上，给目标和草稿各一�
 
 四条 vLLM 的无损规则和 SGLang 默认阈值，TV 都在噪声底的 0.7 到 1.0 倍；三条有损规则是噪声底的 9 到 27 倍。单测把这个判断写成了断言：无损规则低于 2.5 倍，有损规则高于 5 倍。
 
-## 7.3 残差怎么采：指数噪声的 argmax
+## 7.3 残差采样：指数噪声的 argmax
 
 拒绝以后要从 max(p-q, 0) 里采样。常规做法是归一化、前缀和、二分，在 128k 的词表上每个请求都要一次完整的扫描再加一次归约。[rejection_sampler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/sample/rejection_sampler.py) 745 行的 `sample_recovered_tokens` 换了一种写法：每个词抽一个 Exp(1) 噪声 E，取 argmax((p-q)+ / E)。
 
@@ -420,7 +420,7 @@ sim_rejection.py 在一条 V=4 的马尔可夫链上，给目标和草稿各一�
 
 原理是指数分布的“最小者”性质：E_x/r_x 是参数为 r_x 的指数变量，最小的那个落在 x 上的概率正好是 r_x/Σr，和 Gumbel-max 技巧等价。好处是不用归一化，也不用前缀和，一次 argmax 归约就采完。源码 760 行的注释“Create only one distribution for each request”也有讲究：一个请求一轮最多只在一个位置重采，所以每个请求只抽一组噪声，所有位置共用。V1 的 greedy 请求走 793 行的 `rejection_greedy_sample_kernel`，直接比 argmax；random 请求走 896 行的 `rejection_random_sample_kernel`。
 
-# 第 8 章 · 草稿怎么采，块怎么验
+# 第 8 章：草稿采样方式与块验证
 
 ![vLLM 默认 greedy 草稿：目标分布越平，丢掉的接受率越多](assets/13-speculative/fig-08.svg)
 
@@ -454,7 +454,7 @@ greedy 采样（temperature=0）的请求不受这个选项影响，验证直接
 
 实现上，block 只有 MRV2 认：[rejection_sampler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py) 178 行设置 `use_block_verification`，standard、block、synthetic、fly 四种规则都在 [rejection_sampler_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py) 520 行的同一个 `_rejection_kernel` 里，335 行算累积 log p，418 行算残差质量。V1 的采样器只分支 fly 和 synthetic，写了 block 也按 standard 跑。SGLang 对应的是 `--speculative-use-block-verification`，要求 topk=1[[25]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/spec.py)。
 
-# 第 9 章 · 有损规则：拿分布换长度
+# 第 9 章 有损规则：拿分布换长度
 
 ![有损规则拿分布换长度：SGLang acc=0.3 多 82% token，TV 涨到 0.61](assets/13-speculative/fig-09.svg)
 
@@ -516,7 +516,7 @@ synthetic 模式不管草稿对不对，按给定的接受长度或每位接受�
 
 [speculative.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/speculative.py) 596–640 行规定接受率是无条件的、非递增的，`synthetic_acceptance_length` 和 `_rates` 二选一。给接受长度时用的是“最小方差”展开：前 floor(L-1) 位必中，下一位按小数部分，后面全拒。这和真实的接受曲线形状不同（真实曲线是逐位衰减的），所以用它压出来的 CUDA Graph 命中和 KV 占用，和真实草稿会有偏差，只适合做量级估计。
 
-# 第 10 章 · 指标、SGLang 对照与真机实验
+# 第 10 章：指标、SGLang 对照与真机实验
 
 ![EAGLE-3 k=3：vLLM 一行 JSON，SGLang 要配 steps、topk、draft-tokens](assets/13-speculative/fig-10.svg)
 
@@ -545,7 +545,7 @@ synthetic 模式不管草稿对不对，按给定的接受长度或每位接受�
 
 接受长度和接受率两边是同一个量，可以直接比。调参要看的是 Per-position：它从第几位开始掉到 0.3 以下，k 就砍到那一位。i.i.d. 假设下条件接受率每位都约等于 α，真实草稿通常逐位下降，所以 Per-position 掉得比 α^i 快。算任意时间窗口的接受长度用 Prometheus 计数器：1 + Δ`spec_decode_num_accepted_tokens` / Δ`spec_decode_num_drafts`。
 
-## 10.2 同一个需求两边怎么配
+## 10.2 同一需求在两边引擎的配置对照
 
 ```text
 == 同一个需求两边怎么配
@@ -626,7 +626,7 @@ python3 -m unittest test_serve_spec -v
 
 ## 10.4 读源码的顺序
 
-config/speculative.py 77、447、590、613、662、1384–1400、2141 → config/vllm.py 641、746、1084–1100、2416 → v1/core/sched/scheduler.py 372、2354 → v1/spec_decode/llm_base_proposer.py 511、628、1421、1513 → eagle.py 10 → model_executor/models/interfaces.py 1751 → ngram_proposer.py 36、48、210 → v1/sample/rejection_sampler.py 432、745、793、896 → v1/worker/gpu/spec_decode/rejection_sampler.py 178 → rejection_sampler_utils.py 335、418、520 → v1/spec_decode/dynamic/utils.py 7、77 → v1/worker/gpu/spec_decode/adaptive_verification.py 128、227 → fly.py 16 → metrics.py 114。SGLang 侧：srt/arg_groups/spec.py 109–120 → srt/speculative/speculative_hook.py 448、1471 → eagle_utils.py 503、745 → jit_kernel 下的 speculative/sampling.cuh → adaptive_spec_params.py 28、153 → ngram_worker.py。每一行的用途见 spec_matrix.md。
+按顺序依次读 config/speculative.py 77、447、590、613、662、1384–1400、2141，config/vllm.py 641、746、1084–1100、2416，v1/core/sched/scheduler.py 372、2354，v1/spec_decode/llm_base_proposer.py 511、628、1421、1513，eagle.py 10，model_executor/models/interfaces.py 1751，ngram_proposer.py 36、48、210，v1/sample/rejection_sampler.py 432、745、793、896，v1/worker/gpu/spec_decode/rejection_sampler.py 178，rejection_sampler_utils.py 335、418、520，v1/spec_decode/dynamic/utils.py 7、77，v1/worker/gpu/spec_decode/adaptive_verification.py 128、227，fly.py 16，以及 metrics.py 114。SGLang 侧依次读 srt/arg_groups/spec.py 109–120，srt/speculative/speculative_hook.py 448、1471，eagle_utils.py 503、745，jit_kernel 下的 speculative/sampling.cuh，adaptive_spec_params.py 28、153，以及 ngram_worker.py。每一行的用途见 spec_matrix.md。
 
 > 📌 **核对清单**
 > - 能用 (1-α^(k+1))/(1-α) 和 E/(k·c+1) 估出给定 α 和草稿成本下的最优 k 和加速比。

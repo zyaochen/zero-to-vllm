@@ -6,7 +6,7 @@
 >
 > **代码**：[08-prefix-caching](../08-prefix-caching)。sim_prefix_cache.py 只依赖标准库，按源码复刻了 vLLM 的链式块哈希（sha256 + pickle、NONE_HASH、extra_keys、组号后缀）、不去重的哈希表和 LRU 空闲队列，以及 SGLang 的 radix 树（split、插入去重、叶子堆 LRU、lock_ref、extend 后 checkpoint），两边跑同一个调度循环；混合模型部分有滑窗查找、`reachable_block_mask`、分组 padding 和显存账。test_sim_prefix_cache.py 有 16 个单测；trace_prefix.md 是逐行对照表。文中的哈希值、命中率和块号都来自这个脚本。负载是合成的，只用来比较方案之间的相对差别。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 前缀命中还要恢复状态
 
@@ -16,15 +16,15 @@
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **前缀缓存的单位是满块，键是一条哈希链。**每块哈希 = hash(父块哈希, 本块 token, extra_keys)。改一个 token，它所在的块和右边所有块都失配。`cache_salt` 只进第一块，靠父哈希传到最后一块。LoRA 的名字和路径进每一块。默认 sha256 加固定种子，多实例之间哈希一致。
-2. **同一个 prompt 发两遍，也只能命中到 n − 1。**最后一个 token 必须重新前向一次才有 logits。prompt 长度正好是块大小的倍数时，最后一整块都要重算。
-3. **缓存块挂在空闲队列里，被重新分配时才驱逐。**请求结束后，有哈希的块倒序接到队尾，尾块先走；没有哈希的部分块插到队头，马上复用。主干的这个 prepend 让设计文档那个 10 块例子少驱逐了一个缓存块。
-4. **vLLM 不去重，SGLang 去重。**vLLM 的块表只能追加，两条同样的请求各算一份时哈希表里挂两个块，等 LRU 挤掉多余那份。SGLang 在 extend 之后插树，发现前缀已在树里就当场释放自己那份。反过来，vLLM 分配完立刻把满块登记进哈希表，同一批后面的请求就能命中；SGLang 同批请求互相看不见，要靠 LPM 里的同批降级补回来。
-5. **粒度只影响最后一两个百分点，池子大小才决定命中率。**池子够大时，vLLM bs=16 和 SGLang page=1 在 chat 负载上的命中率是 93.24% 和 92.80%；同一负载把池子从 200K 缩到 40K token，两边都掉到 55% 左右。
-6. **滑窗层从右往左查，只缓存能被命中的块。**full 层从左往右查到第一次失配；滑窗层只要求最后 `cdiv(w−1, bs)` 个块连续命中。默认 retention 0 下，一个 32K prompt 在 w=128 的滑窗组里只把 8 块放进哈希表，full 组是 2048 块。
-7. **混合模型按层数最少的那类分组，组间共用一个页池。**Gemma-3-27B 分成 6 个滑窗组加 1 个 full 组，补了 8 个 padding 层；128K 上下文时每请求 KV 比全按 full 存少 83.1%。SGLang 按固定比例切 SWA 池，默认 0.8，同样 40 GiB 下 gpt-oss-20b 的 32K 请求能放 29 条，vLLM 是 53 条。
+1. **前缀缓存的单位是满块，键是一条哈希链**。每块哈希 = hash(父块哈希, 本块 token, extra_keys)。改一个 token，它所在的块和右边所有块都失配。`cache_salt` 只进第一块，靠父哈希传到最后一块。LoRA 的名字和路径进每一块。默认 sha256 加固定种子，多实例之间哈希一致。
+2. **同一个 prompt 发两遍，也只能命中到 n − 1**。最后一个 token 必须重新前向一次才有 logits。prompt 长度正好是块大小的倍数时，最后一整块都要重算。
+3. **缓存块挂在空闲队列里，被重新分配时才驱逐**。请求结束后，有哈希的块倒序接到队尾，尾块先走；没有哈希的部分块插到队头，马上复用。主干的这个 prepend 让设计文档那个 10 块例子少驱逐了一个缓存块。
+4. **vLLM 不去重，SGLang 去重**。vLLM 的块表只能追加，两条同样的请求各算一份时哈希表里挂两个块，等 LRU 挤掉多余那份。SGLang 在 extend 之后插树，发现前缀已在树里就当场释放自己那份。反过来，vLLM 分配完立刻把满块登记进哈希表，同一批后面的请求就能命中；SGLang 同批请求互相看不见，要靠 LPM 里的同批降级补回来。
+5. **粒度只影响最后一两个百分点，池子大小才决定命中率**。池子够大时，vLLM bs=16 和 SGLang page=1 在 chat 负载上的命中率是 93.24% 和 92.80%；同一负载把池子从 200K 缩到 40K token，两边都掉到 55% 左右。
+6. **滑窗层从右往左查，只缓存能被命中的块**。full 层从左往右查到第一次失配；滑窗层只要求最后 `cdiv(w−1, bs)` 个块连续命中。默认 retention 0 下，一个 32K prompt 在 w=128 的滑窗组里只把 8 块放进哈希表，full 组是 2048 块。
+7. **混合模型按层数最少的那类分组，组间共用一个页池**。Gemma-3-27B 分成 6 个滑窗组加 1 个 full 组，补了 8 个 padding 层；128K 上下文时每请求 KV 比全按 full 存少 83.1%。SGLang 按固定比例切 SWA 池，默认 0.8，同样 40 GiB 下 gpt-oss-20b 的 32K 请求能放 29 条，vLLM 是 53 条。
 
-# 第 1 章 · 块哈希：一条从第一块开始的链
+# 第 1 章 块哈希：一条从第一块开始的链
 
 ![块哈希是一条链：改一个 token，它右边的块全部失配](assets/08-prefix-caching/fig-01.svg)
 
@@ -42,7 +42,7 @@ def hash_block_tokens(hash_function, parent_block_hash, curr_block_token_ids, ex
 
 父哈希放在三元组的第一位，第 i 块的哈希就依赖第 0 到 i−1 块的全部内容。这就是“前缀”的含义：改第 17 个 token（bs=16 时在块 1），块 0 不变，块 1 变；块 2 的 token 一个没动，但父哈希变了，它也变。模拟里的单测 `test_change_propagates_right_only` 验证的就是这件事。第一块没有父亲，用 `NONE_HASH` 代替。
 
-## 1.1 种子：为什么默认不随机
+## 1.1 种子：默认使用固定种子的原因
 
 `NONE_HASH` 是链的起点，它怎么来决定了不同进程、不同机器算出的哈希是否一致（[kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py) 96–160 行）。规则是三层：设置了 `PYTHONHASHSEED` 就用它。没设、且哈希算法是 sha256 或 sha256_cbor 这类密码学哈希，用固定字符串 `"vllm-none-hash"`（108 行 `DEFAULT_NONE_HASH_SEED`）。算法是 xxhash 这类非密码学哈希，用 `os.urandom` 随机种子并打一条警告。
 
@@ -78,7 +78,7 @@ cache_salt 是多租户隔离的开关。设计文档的说法是：把 salt 注
 
 哈希表的键是哈希后面再拼上 4 字节大端组号（60–69 行 `make_block_hash_with_group_id`），sha256 的 32 字节加 4 字节，共 36 字节。普通模型只有一个 KV 组，后缀永远是 0；混合模型（第 9 章）里同一段 token 在 full 组和滑窗组各有一份 KV，必须是两个不同的表项。块哈希在请求创建和追加 token 时增量计算（953 行 `get_request_block_hasher`），每次只算新凑满的块，所以哈希的开销和 prefill 的 token 数成正比，不会每步重算整条序列。
 
-# 第 2 章 · 查表：命中上限是 n − 1
+# 第 2 章 查表：命中上限是 n − 1
 
 ![full 层从左往右查到第一次失配，滑窗层从右往左凑够窗口就停](assets/08-prefix-caching/fig-02.svg)
 
@@ -112,7 +112,7 @@ self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
 full attention 的查找只有这么多。滑动窗口层的查法正好反过来，从右往左，图里右半边就是它，第 8 章再讲。混合模型要在多个组之间取一个大家都能接受的命中长度，`HybridKVCacheCoordinator.find_longest_cache_hit`（[kv_cache_coordinator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_coordinator.py) 806–941 行）做的是不动点迭代：各组轮流把命中长度往下压，直到没有组再压。full 组的命中是前缀封闭的（长度 k 能命中，任何更短的也能），所以只查一次，之后直接截断；full 加一种其他注意力类型时一轮就收敛。
 
-# 第 3 章 · 驱逐：缓存块就挂在空闲队列里
+# 第 3 章 驱逐：缓存块就挂在空闲队列里
 
 ![同一个 10 块例子，主干把部分块插到队头，于是不再驱逐缓存块](assets/08-prefix-caching/fig-03.svg)
 
@@ -160,7 +160,7 @@ T3 请求 1 只命中 8 个 token，没到 10 个：块 2 装的是 token 9–12
 
 还有一个容易忽略的推论：vLLM 的驱逐不看树结构。一条前缀中间的块被驱逐，它后面的块哈希还在表里，但查表从左往右遇到第一个失配就停，这些块再也不可能被命中，只能等 LRU 轮到它们。倒序释放让这种情况少见，因为同一条请求里靠后的块总是先走。但不同请求共享前缀时，一个被频繁 touch 的中间块可能比它下游的块更晚回到队尾，于是下游块先被驱逐，这没问题。反过来的情况在 LRU 下也可能发生。SGLang 的 radix 树只驱逐叶子（第 7 章），结构上排除了这种浪费。
 
-# 第 4 章 · 重复块：vLLM 不去重，SGLang 插树时去重
+# 第 4 章 重复块：vLLM 不去重，SGLang 插树时去重
 
 ![vLLM 允许同一前缀有两份 KV，SGLang 插树时把重复那份当场释放](assets/08-prefix-caching/fig-04.svg)
 
@@ -191,7 +191,7 @@ SGLang 的处理完全不同。它的 KV 是按 token 槽位管的（VLLM-07 讲
 
 被抢占的请求也有差别。SGLang retract 一条请求时走 `release_kv_cache(…, checkpoint=False)`（common.py 418 行），不把它已经算出的 KV 插进树，代码里留了 TODO 说以后可以插；vLLM 被抢占请求的满块早在分配时就登记过，释放后照样挂在 LRU 里，重新调度时能命中自己之前的块。第 6 章池子很小时抢占重算量差一个数量级，这是原因之一。
 
-# 第 5 章 · 命中率实验：粒度与同批共享
+# 第 5 章 命中率实验：粒度与同批共享
 
 ![池子够大时，粒度和同批共享决定的只是最后一两个百分点](assets/08-prefix-caching/fig-05.svg)
 
@@ -227,7 +227,7 @@ SGLang 自己知道这个问题。LPM 调度策略里有一段同批前缀检查
 
 > 💡 SGLang 的默认调度策略是 fcfs（[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/f_schedule.py)，86–102 行），不做同批降级；lpm、dfs-weight 这些 cache-aware 策略要显式打开。所以默认配置下，SGLang 更接近 page=1 那一行，离 +defer 那一行远。random 负载三边都是 0%，说明在没有共享前缀的负载上，两套前缀缓存都不会凭空多出命中，开销只剩算哈希和维护数据结构。V1 发布时把前缀缓存改成默认开启，理由就是命中率为 0 时开销也很小[[8]](https://vllm.ai/blog/2025-01-27-v1-alpha-release)。
 
-# 第 6 章 · 命中率由池子大小决定
+# 第 6 章：命中率由池子大小决定
 
 ![决定命中率的是池子：chat 负载从 200K 缩到 40K 槽位，命中率掉到 55%](assets/08-prefix-caching/fig-06.svg)
 
@@ -254,9 +254,9 @@ $ python3 sim_prefix_cache.py --scenario pool
 
 驱逐列的单位不同：vLLM 和 SGLang page=16 是块或页（16 token），SGLang page=1 是 token，所以 403,145 和 23,064 不能直接比，折成 token 后 vLLM 的 23,064 块约是 369K token，量级相当。抢占重算差得多：40K 时 vLLM 重算 4,709 个 token，SGLang 是 3 万多。一个原因是第 4 章说的被 retract 的请求不插树，重来时没有缓存可用；另一个是 SGLang 在 extend 之后才去重，一个 chunk 计算期间重复的那份也占着槽位，池子紧张时更容易挤出抢占，60K 时 vLLM 已经不抢占而 SGLang 还有一两千 token 的重算，主要是后者。
 
-> 💡 这一章的结论直接对应调参：命中率掉了，先看 KV 池大小和并发，块大小往后放。`vllm:kv_cache_usage_perc` 只统计被请求持有的块，挂在 LRU 里的缓存块算空闲，所以它不高也不代表缓存够用。判断缓存是否被挤，要看命中率随负载上升是否下降。能做的事按效果排：提高 `gpu_memory_utilization`，降低 `max_num_seqs` 让 running 少占块，或者用 VLLM-14 的 CPU 卸载把缓存层扩到主存。
+> 💡 这一章的结论直接对应调参：命中率掉了，先看 KV 池大小和并发，块大小往后放。`vllm:kv_cache_usage_perc` 只统计被请求持有的块，挂在 LRU 里的缓存块算空闲，所以这一指标偏低时，缓存空间仍可能不足。判断缓存是否被挤，要看命中率随负载上升是否下降。能做的事按效果排：提高 `gpu_memory_utilization`，降低 `max_num_seqs` 让 running 少占块，或者用 VLLM-14 的 CPU 卸载把缓存层扩到主存。
 
-# 第 7 章 · SGLang 的 radix 树与 cache-aware 调度
+# 第 7 章：SGLang 的 radix 树与 cache-aware 调度
 
 ![SGLang 把前缀存成一棵 radix 树：边上是 token 序列，叶子按最近访问驱逐](assets/08-prefix-caching/fig-07.svg)
 
@@ -285,7 +285,7 @@ radix 树让 SGLang 可以按命中长度排等待队列。LPM（longest prefix 
 
 vLLM V1 的调度策略只有 fcfs 和 priority（[scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/scheduler.py) 21 行），不按命中长度重排。它在同批共享上的优势来自第 2 章的立刻登记，不来自调度；跨批次的前缀局部性则交给集群层：路由器按前缀把请求发到同一个实例，VLLM-19 再讲。
 
-# 第 8 章 · 滑动窗口层：从右往左查，只缓存能命中的块
+# 第 8 章 滑动窗口层：从右往左查，只缓存能命中的块
 
 ![32K prompt 在滑窗组里默认只缓存 8 块：缓存不了命中不到的块](assets/08-prefix-caching/fig-08.svg)
 
@@ -320,7 +320,7 @@ w=4 需要 3 个连续块。11–13 正好 3 个，命中 14。它们被驱逐�
 
 滑窗层的另一个优化在分配侧：`get_num_skipped_tokens`（1148 行）返回 `max(0, n − w + 1)`，窗口以外的块在请求还在跑的时候就可以还给池子。VLLM-07 第 4 章提到的“先还滑动窗口外的块”就是这个。
 
-# 第 9 章 · 分组：一个页池放下几种注意力
+# 第 9 章 分组：一个页池放下几种注意力
 
 ![混合模型按层数最少的那类分组，每组共用一个块表，不齐的补 padding 层](assets/08-prefix-caching/fig-09.svg)
 
@@ -346,7 +346,7 @@ Mamba 层把这个机制推到了边界：一层 Mamba 的状态是固定大小�
 
 同样的问题，Jenga 的方案走得更远：按各层 embedding 大小的最小公倍数切大页，大页里再按各层需要切小页，同时按层的类型定制驱逐和前缀匹配，论文报告显存利用率最多提高 79.6%，吞吐最多 4.92 倍[[13]](https://arxiv.org/abs/2503.18292)。vLLM 的分组 + padding 是一个更简单的近似：页大小统一，代价就是那几个 padding 层。
 
-# 第 10 章 · 混合 KV 的显存账：vLLM 统一页池 vs SGLang 固定比例
+# 第 10 章 混合 KV 的显存账：vLLM 统一页池 vs SGLang 固定比例
 
 ![滑窗层越多、上下文越长，混合 KV 管理省得越多；SGLang 的固定比例会把省下的让出去](assets/08-prefix-caching/fig-10.svg)
 
@@ -376,7 +376,7 @@ SGLang 对 SWA 模型的处理是两个池子：full 层一个，滑窗层一个
 
 > 💡 调低 `swa_full_tokens_ratio` 不是免费的：SWA 池小了，能保留的滑窗前缀检查点也少，混合模型的前缀命中会下降。vLLM 统一页池没有这个比例要调，代价是第 8 章的 retention 和第 9 章的 padding。两边都在用不同方式回答同一个问题：滑窗层省下来的显存，给并发还是给缓存。Marconi 讨论的也是这个权衡" + R("marconi") + "。
 
-# 第 11 章 · 演化、旋钮与动手核对
+# 第 11 章：演化、旋钮与动手核对
 
 ## 11.1 演化
 
@@ -433,7 +433,7 @@ curl -fsS http://127.0.0.1:8000/metrics
 
 ## 11.5 读源码的顺序
 
-kv_cache_utils.py 60（组号后缀）→ 96–160（种子）→ 637–707（extra_keys、`hash_block_tokens`）→ 953（增量哈希）→ block_pool.py 36–96（不去重的哈希表）→ 202–300（查、登记）→ 706、769、792、816（分配、驱逐、touch、释放）→ kv_cache_manager.py 266–328、612–626 → single_type_kv_cache_manager.py 743、956–1064、1066–1145 → kv_cache_coordinator.py 806–941 → kv_cache_planning.py 522–552。设计文档读 prefix_caching.md 和 hybrid_kv_cache_manager.md。SGLang 读 mem_cache/radix_cache.py、common.py、managers/schedule_policy.py。trace_prefix.md 里有逐行对照表。
+按顺序依次读 kv_cache_utils.py 60（组号后缀）、96–160（种子）、637–707（extra_keys、`hash_block_tokens`）与 953（增量哈希），block_pool.py 36–96（不去重的哈希表）、202–300（查、登记）与 706、769、792、816（分配、驱逐、touch、释放），kv_cache_manager.py 266–328、612–626，single_type_kv_cache_manager.py 743、956–1064、1066–1145，kv_cache_coordinator.py 806–941，以及 kv_cache_planning.py 522–552。设计文档读 prefix_caching.md 和 hybrid_kv_cache_manager.md。SGLang 读 mem_cache/radix_cache.py、common.py、managers/schedule_policy.py。trace_prefix.md 里有逐行对照表。
 
 > 📌 **核对清单**
 > - 能写出块哈希的三元组，解释为什么改一个 token 右边全部失配、cache_salt 为什么只进第一块。

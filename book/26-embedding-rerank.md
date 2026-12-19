@@ -8,16 +8,16 @@
 
 > 💻 **代码**：[26-embedding-rerank](../26-embedding-rerank)。sim_pool.py 有 4 个场景：models 移植了 vLLM 对池化模型的 chunked prefill 和 prefix caching 判定，并列出两家的起服参数；ledger 算一步的时间；rerank 算一次查询的在线算力；mrl 算截维后的存储。pool_client.py 是只用标准库的客户端，覆盖 embed、search、rerank 和压测。16 个单测钉住了参数量、默认开关、每步预算、rerank 的 token 账，并让客户端对着本地假服务端核对两家的响应格式。serve_pool.sh 是真机实验。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
-1. **池化请求一步就结束。**调度器对池化模型每步不预留采样位，拿到 pooler 输出就把请求标成结束。没有 decode，所以没有 TPOT 和 ITL，`vllm bench serve` 对池化模型默认只报端到端延迟 e2el。
-2. **Qwen3-Embedding 要写 `--runner pooling`，Qwen3-Reranker 还要改架构。**Qwen3-Embedding 的 config.json 写的是 Qwen3ForCausalLM，vLLM 靠仓库里 sentence-transformers 的 modules.json 认出它是池化模型，显式写上更稳。Qwen3-Reranker 要用 `--hf-overrides` 改成 Qwen3ForSequenceClassification，并配官方模板。bge 系列架构本身就是池化模型，不用加参数。
-3. **注意力方向决定能不能分块、能不能复用前缀。**双向注意力的 bge-m3 和 bge-reranker-v2-m3 两样都默认关，单条输入必须整条放进一步。因果注意力配 LAST 池化的 Qwen3-Embedding 和 Qwen3-Reranker 两样都默认开。
-4. **没有 decode，几乎每一步都在算力区。**H100 上 Qwen3-Embedding-0.6B 一步只要超过 111 个 token 就从读权重受限转成算力受限。每条 512 token、MFU 按 40% 假设，上限是 822 条/秒；换 8B 只剩 55 条/秒。
-5. **精排的在线算力是召回的上千倍。**一次查询带 100 篇 512 token 的候选，bi-encoder 在线只算 query，28.3 GFLOP；bge-reranker-v2-m3 要算 100 个句对，36,050 GFLOP，是前者的 1274 倍。所以先用向量召回，再只对前几十篇精排。
-6. **截维在 vLLM 里要先声明。**请求带 `dimensions` 时，模型 config 里要有 `is_matryoshka` 或 `matryoshka_dimensions`，否则直接返回 400。Qwen3-Embedding 的 config.json 两个都没有，要在启动时用 `--hf-overrides` 补上。
+1. **池化请求一步就结束**。调度器对池化模型每步不预留采样位，拿到 pooler 输出就把请求标成结束。没有 decode，所以没有 TPOT 和 ITL，`vllm bench serve` 对池化模型默认只报端到端延迟 e2el。
+2. **Qwen3-Embedding 要写 `--runner pooling`，Qwen3-Reranker 还要改架构**。Qwen3-Embedding 的 config.json 写的是 Qwen3ForCausalLM，vLLM 靠仓库里 sentence-transformers 的 modules.json 认出它是池化模型，显式写上更稳。Qwen3-Reranker 要用 `--hf-overrides` 改成 Qwen3ForSequenceClassification，并配官方模板。bge 系列架构本身就是池化模型，不用加参数。
+3. **注意力方向决定能不能分块、能不能复用前缀**。双向注意力的 bge-m3 和 bge-reranker-v2-m3 两样都默认关，单条输入必须整条放进一步。因果注意力配 LAST 池化的 Qwen3-Embedding 和 Qwen3-Reranker 两样都默认开。
+4. **没有 decode，几乎每一步都在算力区**。H100 上 Qwen3-Embedding-0.6B 一步只要超过 111 个 token 就从读权重受限转成算力受限。每条 512 token、MFU 按 40% 假设，上限是 822 条/秒；换 8B 只剩 55 条/秒。
+5. **精排的在线算力是召回的上千倍**。一次查询带 100 篇 512 token 的候选，bi-encoder 在线只算 query，28.3 GFLOP；bge-reranker-v2-m3 要算 100 个句对，36,050 GFLOP，是前者的 1274 倍。所以先用向量召回，再只对前几十篇精排。
+6. **截维在 vLLM 里要先声明**。请求带 `dimensions` 时，模型 config 里要有 `is_matryoshka` 或 `matryoshka_dimensions`，否则直接返回 400。Qwen3-Embedding 的 config.json 两个都没有，要在启动时用 `--hf-overrides` 补上。
 
-# 第 1 章 · 请求路径：池化请求只走一次 prefill
+# 第 1 章 请求路径：池化请求只走一次 prefill
 
 ![池化请求一步就结束：没有 decode，也就没有 TPOT](assets/26-embedding-rerank/fig-01.svg)
 
@@ -35,9 +35,9 @@
 
 > 🔁 **回到主线**：池化请求在一步 prefill 之后就结束，生成模型调参里围绕 decode 的那一半旋钮在这里全部失效。剩下的问题是 prefill 本身怎么排，而怎么排先取决于起服时引擎把模型认成了什么，这是下一章的内容。
 
-# 第 2 章 · 起服：六个模型各要什么参数
+# 第 2 章 起服：六个模型各要什么参数
 
-## 2.1 引擎怎么认出池化模型
+## 2.1 引擎识别池化模型的判定顺序
 
 vLLM 的 `--runner` 默认是 auto。判定顺序是：先看仓库里有没有 sentence-transformers 的 modules.json，有就判成 pooling（`vllm/config/model.py:1296`，注释写的是 “Some Sentence Transformers models use \*ForCausalLM archs”）；再查架构注册表。Qwen3-Embedding 的 config.json 写的是 Qwen3ForCausalLM，靠 modules.json 才被认出来，所以本篇统一显式写 `--runner pooling`，避免换了镜像或离线目录缺文件时退回生成模式。
 
@@ -54,7 +54,7 @@ vLLM 的 `--runner` 默认是 auto。判定顺序是：先看仓库里有没有 
 
 矩阵乘参数是按 config.json 逐项累加的，只算注意力投影和 MLP，不含词表 embedding：embedding 是按行查表，每步只读用到的几行。embedding 和 rerank 也都不需要整张 lm_head。
 
-## 2.3 Qwen3-Reranker 为什么要改架构
+## 2.3 Qwen3-Reranker 改写分类头的原理
 
 Qwen3-Reranker 发布的是一个普通的因果语言模型，打分方式是让模型判断「文档是否满足 query」，取下一个 token 是 yes 和 no 的概率。vLLM 把它改造成单行分类头：加载权重时取 lm_head 里 yes 和 no 两行，相减后作为 score 层的权重，然后删掉整张 lm_head（`vllm/model_executor/models/adapters.py:566`）。这一行算出的是 logit(yes) − logit(no)，过 sigmoid 后正好等于 P(yes) / (P(yes) + P(no))。这样每个句对只多算一个 1024 维的点积，不用投影到 15 万的词表上。
 
@@ -62,7 +62,7 @@ Qwen3-Reranker 发布的是一个普通的因果语言模型，打分方式是�
 
 > 🔁 **回到主线**：起服参数决定了引擎把模型认成什么结构、用什么池化方式。结构里最关键的一项是注意力方向，下一章看它怎样决定 chunked prefill 和 prefix caching 能不能开。
 
-# 第 3 章 · 默认开关：注意力方向决定分块和前缀复用
+# 第 3 章 默认开关：注意力方向决定分块和前缀复用
 
 ![注意力方向决定能不能分块、能不能复用前缀](assets/26-embedding-rerank/fig-02.svg)
 
@@ -74,15 +74,15 @@ Qwen3-Reranker 发布的是一个普通的因果语言模型，打分方式是�
 - 因果注意力配 MEAN 或 CLS 池化：两样都不支持。
 - 因果注意力配 LAST 池化（以及取最后一个位置的分类头）：两样都支持。因果注意力下前缀的 KV 与后文无关，分块和复用都成立。
 
-启动后还有一道兜底：引擎核心收集各 worker 的 KV spec，只要有一层标了 `non_causal`，就强制关掉这两项，并打日志 “Disabling chunked prefill: model has non-causal attention layers.”（`vllm/v1/engine/core.py:274`）。手动用参数打开不支持的开关时，`arg_utils.py:3076` 会警告 “This model does not officially support chunked prefill”。
+启动后还有一道保护检查：引擎核心收集各 worker 的 KV spec，只要有一层标了 `non_causal`，就强制关掉这两项，并打日志 “Disabling chunked prefill: model has non-causal attention layers.”（`vllm/v1/engine/core.py:274`）。手动用参数打开不支持的开关时，`arg_utils.py:3076` 会警告 “This model does not officially support chunked prefill”。
 
-## 3.2 不分块时预算怎么定
+## 3.2 不分块时的每步预算规则
 
 每步 token 预算 `max_num_batched_tokens` 的默认值按显存和卡名分档：显存不少于 70 GiB 且不是 A100 的卡，API server 默认 8192；A100 和小显存卡是 2048（`vllm/engine/arg_utils.py:2995` 起）。不开 chunked prefill 时，预算会被抬到 max(max_model_len, 默认值)（`:3202`），保证最长的一条输入能整条放进一步。bge-m3 的 max_model_len 是 8192，所以在 A100 上它的预算也是 8192，而 Qwen3-Embedding 在 A100 上只有 2048，长输入会被切成多块跨步算。
 
 > 🔁 **回到主线**：注意力方向一旦确定，分块、前缀复用和每步预算都跟着定了。剩下能算的是这一步到底要花多少时间，以及一张卡每秒能处理多少条，这是下一章的账本。
 
-# 第 4 章 · 账本：一步的时间和吞吐上限
+# 第 4 章 账本：一步的时间和吞吐上限
 
 ![同一张 H100，0.6B 每秒 822 条，8B 只有 55 条](assets/26-embedding-rerank/fig-03.svg)
 
@@ -111,7 +111,7 @@ bge-m3 的每 token 运算量比 Qwen3-Embedding-0.6B 少三成，上限因此�
 
 > 🔁 **回到主线**：一条 embedding 请求的成本几乎完全是 prefill 的算力，账本可以按 token 数线性地算。按这个账去看一个检索系统，钱主要花在哪一步，就看每次查询在线要过模型多少个 token，这是下一章召回和精排的分工问题。
 
-# 第 5 章 · 召回与精排：在线算力差三个数量级
+# 第 5 章 召回与精排：在线算力差三个数量级
 
 ![精排 100 篇的在线算力是召回的 1274 倍](assets/26-embedding-rerank/fig-04.svg)
 
@@ -136,7 +136,7 @@ Qwen3-Reranker 每个句对比 bge 多出 74 个模板 token（61 + 4 + 9），�
 
 > 🔁 **回到主线**：在线算力的大头在精排，召回的在线成本可以忽略。召回的成本挪到了离线：入库时要为每篇文档算一次向量并存下来，存多少维直接决定向量库的大小，这是下一章的截维问题。
 
-# 第 6 章 · 截维：dimensions 在 vLLM 里要先声明
+# 第 6 章 截维：dimensions 在 vLLM 里要先声明
 
 ![1000 万个向量截到 256 维，存储从 41 GB 降到 10.2 GB](assets/26-embedding-rerank/fig-05.svg)
 
@@ -152,7 +152,7 @@ Qwen3-Embedding 的模型卡说支持自定义输出维度，但 config.json 里
 
 > 🔁 **回到主线**：截到 256 维能把离线存储降到四分之一，但在 vLLM 里要先在 config 里声明 Matryoshka，引擎不替你判断模型是否训练过 MRL。到这里，vLLM 侧的起服、开关、账本和截维都有了结论。SGLang 也能服务同样的六个模型，但起服参数、缓存开关和截维校验的取舍不同，下一章逐项对照，避免把一家的参数照抄到另一家。
 
-# 第 7 章 · 对照 SGLang：同一个模型，两套起法
+# 第 7 章 对照 SGLang：同一个模型，两套起法
 
 | 项目 | vLLM（0d6f92a） | SGLang（8fabf5e） |
 |-|-|-|
@@ -168,7 +168,7 @@ Qwen3-Embedding 的模型卡说支持自定义输出维度，但 config.json 里
 
 > 🔁 **回到主线**：两家对同一个模型的认法不同，参数不能互相照抄，但第 4–5 章的算力账两家通用。账本里的数都是估算，最后一章给出在真机上核对它们的命令。
 
-# 第 8 章 · 真机实验
+# 第 8 章：真机实验
 
 ## 8.1 命令
 
@@ -218,12 +218,6 @@ bash serve_pool.sh bench_rr 100
 4. Qwen3-Reranker 模板的 token 数（61 / 4 / 9）是用 Qwen3-0.6B 的 tokenizer 对默认 instruction 数的；改了 instruction 或换了 tokenizer 要重数。
 5. Qwen3-Embedding 是否适合截到 256 维、召回损失多少，本篇没有测，以模型卡和自己的评测集为准。
 6. 模型结构取自 Hugging Face main 分支的 config.json，2026 年 11 月 19 日读取。
-
-# 修订记录
-
-| 版本 | 日期 | 变更 |
-|-|-|-|
-| v1 | 2026-11-19 | 首版。源码基线 vllm 0d6f92a、sglang 8fabf5e；账本由 sim_pool.py 生成，16 个单测通过；GPU 实验未跑。 |
 
 # 参考文献
 

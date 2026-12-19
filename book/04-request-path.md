@@ -6,7 +6,7 @@
 >
 > **代码**：[04-request-path](../04-request-path)。sim_processes.py 只依赖标准库，输入 TP/PP/DP/EP、LB 模式和节点数，按 serve.py 的分派逻辑打印进程树和通道；trace_request.md 是 23 步调用链和五个时间戳的速查表，可以对着 `py-spy dump` 的输出看。
 
-# 导读 · 先给结论
+# 导读：先给结论
 
 ## 请求进入两种混合模型
 
@@ -16,14 +16,14 @@ API、EngineCore、Scheduler 和 Worker 的进程链仍可共用。进入 Model 
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **单卡也是两个进程。**vllm serve 主进程就是 API server，负责 HTTP、tokenize 和 detokenize；调度器在另一个叫 `VLLM::EngineCore` 的进程里。TP=N 时再多出 N 个 worker；内部负载均衡的 DP=4 一共 14 个进程。`VLLM_ENABLE_V1_MULTIPROCESSING=0` 对 vllm serve 不起作用，`AsyncLLM` 总是走多进程客户端。
-2. **两段 IPC 的做法不一样。**前端到 EngineCore 用 ZMQ（ROUTER/DEALER 进，PUSH/PULL 出），消息用 msgpack 编码，256 B 以上的张量走带外帧；EngineCore 到 worker 用共享内存环形缓冲广播，10 个 16 MiB 的 chunk，超过 chunk 大小的消息才退回 ZMQ。跨节点的 reader 一律走 TCP。
-3. **EngineCore 不碰 GPU。**它只做调度和收发，forward 在 worker 进程里。默认开着异步调度，`batch_queue_size=2`：第 N 步还在 GPU 上跑时，第 N+1 步已经调度好、发出去了。只有 TP rank 0（PP 时是最后一个 stage 的第一个 rank）把结果送回来。
-4. **Prometheus 的 TTFT 两端都在 API server 里，用的是墙钟。**`first_token_latency = iteration_timestamp − arrival_time`，所以它包含 ZMQ 回程和前端处理输出的排队时间；queue、prefill、decode 三段则全在 EngineCore 里用 `time.monotonic()` 算，两组时间戳不能互相相减。
-5. **SGLang 切的位置不同。**SGLang 的调度器和 model runner 在同一个进程，每个 TP rank 各跑一份调度，请求由 TP0 收下再广播；detokenize 是独立进程。vLLM 则把调度单独拎成一个不碰 GPU 的进程，detokenize 留在前端。进程数一样，瓶颈出现的位置不一样。
-6. **这套结构是被 CPU 开销逼出来的。**v0.5 时代 Llama 3 8B 在一张 H100 上只有 38% 的时间在跑 GPU，HTTP 服务占 33%，调度占 29%[[1]](https://vllm.ai/blog/2024-09-05-perf-update)。拆进程、隔离 EngineCore、把输入准备搬到 GPU 上，是三次针对同一个问题的改造。
+1. **单卡也是两个进程**。vllm serve 主进程就是 API server，负责 HTTP、tokenize 和 detokenize；调度器在另一个叫 `VLLM::EngineCore` 的进程里。TP=N 时再多出 N 个 worker；内部负载均衡的 DP=4 一共 14 个进程。`VLLM_ENABLE_V1_MULTIPROCESSING=0` 对 vllm serve 不起作用，`AsyncLLM` 总是走多进程客户端。
+2. **两段 IPC 的做法不一样**。前端到 EngineCore 用 ZMQ（ROUTER/DEALER 进，PUSH/PULL 出），消息用 msgpack 编码，256 B 以上的张量走带外帧；EngineCore 到 worker 用共享内存环形缓冲广播，10 个 16 MiB 的 chunk，超过 chunk 大小的消息才退回 ZMQ。跨节点的 reader 一律走 TCP。
+3. **EngineCore 不碰 GPU**。它只做调度和收发，forward 在 worker 进程里。默认开着异步调度，`batch_queue_size=2`：第 N 步还在 GPU 上跑时，第 N+1 步已经调度好、发出去了。只有 TP rank 0（PP 时是最后一个 stage 的第一个 rank）把结果送回来。
+4. **Prometheus 的 TTFT 两端都在 API server 里，用的是墙钟**。`first_token_latency = iteration_timestamp − arrival_time`，所以它包含 ZMQ 回程和前端处理输出的排队时间；queue、prefill、decode 三段则全在 EngineCore 里用 `time.monotonic()` 算，两组时间戳不能互相相减。
+5. **SGLang 切的位置不同**。SGLang 的调度器和 model runner 在同一个进程，每个 TP rank 各跑一份调度，请求由 TP0 收下再广播；detokenize 是独立进程。vLLM 则把调度单独拎成一个不碰 GPU 的进程，detokenize 留在前端。进程数一样，瓶颈出现的位置不一样。
+6. **这套结构是被 CPU 开销逼出来的**。v0.5 时代 Llama 3 8B 在一张 H100 上只有 38% 的时间在跑 GPU，HTTP 服务占 33%，调度占 29%[[1]](https://vllm.ai/blog/2024-09-05-perf-update)。拆进程、隔离 EngineCore、把输入准备搬到 GPU 上，是三次针对同一个问题的改造。
 
-# 第 1 章 · 先数进程
+# 第 1 章：先数进程
 
 启动一个最普通的单卡服务，换个终端看进程：
 
@@ -49,7 +49,7 @@ $ ps -eo pid,ppid,comm,args | grep -E "VLLM|vllm serve" | grep -v grep
 | api_server_count > 1 | `run_multi_api_server`（269 行） | 主进程只做监工，N 个 `APIServer_i` 子进程用 `SO_REUSEPORT` 共享一个监听端口（298 行 `reuse_port=num_api_servers>1`） |
 | 其他（单卡、TP、PP） | `uvloop.run(run_server(args))` | 主进程自己就是 API server |
 
-EngineCore 和 worker 是 API server 拉起来的：`AsyncLLM.__init__` 调 `EngineCoreClient.make_async_mp_client`（[async_llm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py) 193 行），它再经 `launch_core_engines`（[utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/utils.py)）起 EngineCore 进程；EngineCore 构造 executor 时，`MultiprocExecutor` 再拉起 N 个 `WorkerProc`。所以进程树是三层：serve → EngineCore → Worker。
+EngineCore 和 worker 是 API server 拉起来的：`AsyncLLM.__init__` 调 `EngineCoreClient.make_async_mp_client`（[async_llm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py) 193 行），它再经 `launch_core_engines`（[utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/utils.py)）起 EngineCore 进程；EngineCore 构造 executor 时，`MultiprocExecutor` 再拉起 N 个 `WorkerProc`。所以进程树是三层，从上到下依次是 serve、EngineCore、Worker。
 
 > 💡 **VLLM_ENABLE_V1_MULTIPROCESSING=0 管不到 vllm serve**：这个环境变量只在 `LLMEngine`（离线 `LLM()`）里起作用（[llm_engine.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/llm_engine.py) 170 行），设成 0 会退化成进程内的 `InprocClient`。`AsyncLLM` 直接调 `make_async_mp_client`，不看这个开关；`make_client` 里 asyncio 模式加非多进程的组合会直接抛 `NotImplementedError`（[core_client.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core_client.py)）。想在单进程里调试 vllm serve 的调度逻辑，只能 attach 到 EngineCore 进程上，或者改用离线 LLM。
 
@@ -100,7 +100,7 @@ vllm serve 主进程            run_multi_api_server（SO_REUSEPORT 共享监听
 
 跨节点的 TP×PP 是最容易看错的一种。sim 给出的主节点有 4 个 worker，`MessageQueue(n_reader=8, n_local_reader=4)`，另外 4 个 reader 在从节点上，经 ZMQ TCP 订阅；output_rank 是 4，也就是最后一个 PP stage 的第一个 TP rank（`_get_output_rank = world_size − tp × pcp`），它在从节点上，结果要经 socket 回到主节点的 EngineCore。从节点的 vllm serve 进程既没有 API server 也没有 EngineCore（[serve.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/cli/serve.py) 218 行）。
 
-# 第 2 章 · 一条请求的 23 步
+# 第 2 章：一条请求的 23 步
 
 下面跟着这条请求走：
 
@@ -122,7 +122,7 @@ curl -N localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 | 2 | [serving.py:287](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/openai/chat_completion/serving.py#L287) | 校验请求、解析 LoRA 和模型名 |
 | 3 | [serving.py:302](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/openai/chat_completion/serving.py#L302) | `render_chat_request`：套 chat template，tokenize |
 | 4 | [async_llm.py:726](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py#L726) | `AsyncLLM.generate`：建 `RequestOutputCollector` |
-| 5 | [async_llm.py:325](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py#L325) | `check_admission`：超过 `--max-num-queued-reqs` / `--max-num-queued-tokens` 返回 503 |
+| 5 | [async_llm.py:325](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py#L325) | `check_admission`：超过 `--max-num-queued-reqs` 或 `--max-num-queued-tokens` 返回 503 |
 | 6 | [input_processor.py:424](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/input_processor.py#L424) | `process_inputs`：`arrival_time = time.time()`，组 `EngineCoreRequest` |
 | 7 | [async_llm.py:567](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py#L567) | `_add_request`：在 OutputProcessor 里登记，再 `add_request_async` |
 | 8 | [core_client.py:1771](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core_client.py#L1771) | DP>1 时选 rank；ROUTER 发出 msgpack 帧 |
@@ -137,9 +137,9 @@ curl -N localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 |-|-|-|-|
 | 9 | 输入线程 | [core.py:1990](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L1990) | `process_input_sockets`：DEALER 收帧，msgpack 解码 |
 | 10 | 输入线程 | [core.py:1168](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L1168) | `preprocess_add_request`：建 `Request`、算块哈希、启动 grammar 编译，放进 `input_queue` |
-| 11 | 主线程 | [core.py:1669](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L1669) | `run_busy_loop`：`_process_input_queue` → `_process_engine_step` |
+| 11 | 主线程 | [core.py:1669](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L1669) | `run_busy_loop`：先调 `_process_input_queue`，再调 `_process_engine_step` |
 | 12 | 主线程 | [scheduler.py:2929](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/sched/scheduler.py#L2929) | `Scheduler.add_request`：进 waiting，记 `QUEUED` |
-| 13 | 主线程 | [core.py:715](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L715) | `step_with_batch_queue`：schedule → `execute_model(non_block=True)` |
+| 13 | 主线程 | [core.py:715](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L715) | `step_with_batch_queue`：完成调度后调用 `execute_model(non_block=True)` |
 | 14 | 主线程 | [scheduler.py:699](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/sched/scheduler.py#L699) | `Scheduler.schedule`：分 token 预算，记 `SCHEDULED` |
 | 15 | 主线程 | [multiproc_executor.py:406](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/executor/multiproc_executor.py#L406) | `execute_model`：写入 `rpc_broadcast_mq` |
 
@@ -153,25 +153,25 @@ EngineCore 进程有三条执行流。主线程跑 busy loop，只和两个 `que
 |-|-|-|
 | 16 | [multiproc_executor.py:1154](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/executor/multiproc_executor.py#L1154) | `worker_busy_loop`：从共享内存 `dequeue` 出 `(method, args, kwargs, output_rank)` |
 | 17 | [gpu_worker.py:1337](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py#L1337) | `Worker.execute_model`：PP 时收发中间张量 |
-| 18 | [model_runner.py:1794](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/model_runner.py#L1794) | MRV2 `execute_model`：更新请求状态 → prepare_inputs → forward |
+| 18 | [model_runner.py:1794](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/model_runner.py#L1794) | MRV2 `execute_model`：依次更新请求状态、执行 prepare_inputs 与 forward |
 | 19 | [model_runner.py:2181](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/model_runner.py#L2181) | `sample_tokens`：采样，返回 `AsyncModelRunnerOutput` |
 
 worker 拿不到“这条请求的全部 prompt”，只拿到 `SchedulerOutput`：新请求的 token 和块表，老请求只有增量（这一步新分到的块、要算的 token 数）。worker 自己维护一份持久化的请求状态，每步只做 diff。这是 V1 的 Persistent Batch 设计，目的是让每步要广播的数据尽量小[[2]](https://vllm.ai/blog/2025-01-27-v1-alpha-release)。第 19 步在 output_rank 上由 `WorkerAsyncOutputCopy` 线程等 D2H 拷贝完成后再把结果放进 response 队列，worker 主线程不等，直接回去收下一步。
 
 ## 2.4 回程
 
-| # | 进程 / 线程 | 位置 | 做什么 |
+| # | 进程与线程 | 位置 | 做什么 |
 |-|-|-|-|
 | 20 | EngineCore 主线程 | [scheduler.py:2260](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/sched/scheduler.py#L2260) | `update_from_output`：追加 token，检查停止条件；`EngineCoreOutputs` 构造时打 timestamp |
-| 21 | EngineCore 输出线程 | [core.py:2099](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L2099) | `process_output_sockets`：msgpack `encode_into` 复用缓冲 → PUSH |
+| 21 | EngineCore 输出线程 | [core.py:2099](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py#L2099) | `process_output_sockets`：msgpack `encode_into` 复用缓冲后通过 PUSH 发出 |
 | 22 | API server | [async_llm.py:876](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py#L876) | `output_handler`：PULL 收到后按 128 条一片调 `process_outputs` |
 | 23 | API server | [output_processor.py:728](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/output_processor.py#L728) | 算指标、增量 detokenize、放进 collector；[serving.py:472](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/openai/chat_completion/serving.py#L472) 拼 SSE chunk |
 
 EngineCore 送回去的只有 token id。detokenize 发生在 API server 里，stop string 的匹配也在这里（第 23 步）。所以 stop string 命中之后，前端要反过来给 EngineCore 发一个 abort（`reqs_to_abort`），这中间 EngineCore 可能已经多算了一两步。stop token id 的判断则在 EngineCore 的 `update_from_output` 里，没有这个延迟。对时延敏感的场景，能用 `stop_token_ids` 就别用 `stop`。
 
-> 💡 **每一跳都是一次序列化**：数一下这条链，HTTP JSON → Python 对象 → msgpack（前端到 EngineCore）→ pickle 进共享内存（EngineCore 到 worker）→ pickle 回来（worker 到 EngineCore）→ msgpack（EngineCore 到前端）→ JSON（SSE）。GPU 之外的每一跳都要编码一次、解码一次。V1 的很多优化（Persistent Batch 只发增量、msgpack 零拷贝、复用发送缓冲、I/O 线程）都是在减少这几跳的成本。
+> 💡 **每一跳都是一次序列化**：数一下这条链：先由 HTTP JSON 解析为 Python 对象，再编成 msgpack 从前端发往 EngineCore，随后经 pickle 写入共享内存送达 worker，结果由 worker 经 pickle 返回 EngineCore，再编成 msgpack 发回前端，最终输出为 SSE 的 JSON。GPU 之外的每一跳都要编码一次、解码一次。V1 的很多优化（Persistent Batch 只发增量、msgpack 零拷贝、复用发送缓冲、I/O 线程）都是在减少这几跳的成本。
 
-# 第 3 章 · 两段 IPC
+# 第 3 章：两段 IPC
 
 ![两段 IPC：前端到 EngineCore 走 ZMQ，EngineCore 到 worker 走共享内存环形缓冲](assets/04-request-path/fig-03.svg)
 
@@ -183,7 +183,7 @@ EngineCore 送回去的只有 token id。detokenize 发生在 API server 里，s
 
 编码用 msgspec 的 msgpack[[4]](https://github.com/jcrist/msgspec)。[serial_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/serial_utils.py) 里的 `MsgpackEncoder` 对 tensor 和 ndarray 做了特殊处理：小于 `VLLM_MSGPACK_ZERO_COPY_THRESHOLD`（默认 256 B）的直接内联进 msgpack，大于它的作为单独的帧，用 `send_multipart(copy=False)` 零拷贝发出去，接收端 `recv_multipart(copy=False)` 拿到的是 zmq 帧的 buffer 视图。输出线程还维护了一个发送缓冲池，用 `encode_into` 往已有的 bytearray 里写，靠 zmq 的 `MessageTracker` 判断缓冲什么时候可以复用（core.py 2099 行起）。
 
-## 3.2 EngineCore → worker：共享内存环形缓冲
+## 3.2 EngineCore 到 worker：共享内存环形缓冲
 
 TP=N 时，每一步的 `SchedulerOutput` 要同时给 N 个 worker。vLLM 没有用 N 次 ZMQ 发送，而是自己写了一个单写多读的共享内存环形缓冲：[shm_broadcast.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/device_communicators/shm_broadcast.py) 的 `ShmRingBuffer`（277 行）和外面包的 `MessageQueue`（495 行）。
 
@@ -214,7 +214,7 @@ TP=N 时，每一步的 `SchedulerOutput` 要同时给 N 个 worker。vLLM 没�
 
 每个 worker 有自己的 `worker_response_mq`。`execute_model` 和 `sample_tokens` 调 `collective_rpc` 时传了 `unique_reply_rank=self.output_rank`（[multiproc_executor.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/executor/multiproc_executor.py) 406–428 行），EngineCore 只读这一个 rank 的队列。TP 的各个 rank 采样结果本来就一样（同一个 logits、同一个随机种子），没必要都发回来。其他 rank 的 response 队列只在 `collective_rpc` 需要所有 rank 回复时才读，比如 `determine_available_memory`，这时 EngineCore 会取各 rank 的最小值。
 
-# 第 4 章 · EngineCore 的主循环
+# 第 4 章：EngineCore 的主循环
 
 busy loop 本身只有四行（[core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 1669 行）：
 
@@ -273,7 +273,7 @@ engine_core_outputs = self.scheduler.update_from_output(scheduler_output, model_
 
 > 💡 **结构化输出会打断流水线**：bitmask 依赖 FSM 的当前状态，FSM 的状态依赖上一步采到的 token。异步调度下，调度第 N+1 步时第 N 步的 token 还没回来，所以 `pending_structured_output_tokens` 为真时，第 N+1 步的 forward 照样发出去，但采样推迟到处理完第 N 步的输出之后（`deferred_scheduler_output`）。forward 还是重叠的，采样不重叠。VLLM-16 会再回到这里。
 
-# 第 5 章 · 五个时间戳
+# 第 5 章：五个时间戳
 
 VLLM-03 留了一个问题：服务端记录了五个时间戳，Prometheus 的 TTFT、queue time、prefill time、decode time 都由它们算出来，可它们各自在哪个进程、用哪个时钟记录？两个进程，两种时钟。
 
@@ -298,11 +298,11 @@ inference_time = last_token_ts − scheduled_ts
 
 但 `arrival_time` 是另一个进程的墙钟，不能和它们相减。源码在 [\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/__init__.py) 209–213 行特意写了注释：*timestamps should not be compared with timestamps from other processes*。那 TTFT 怎么算？源码用的是 `first_token_latency = iteration_timestamp − arrival_time`（stats.py:525），没有拿 `first_token_ts − arrival_time` 去减。`iteration_timestamp` 是 API server 的 output_handler 每收到一批输出就新建一个 `IterationStats` 时记下的 `time.time()`（stats.py:478，async_llm.py:883）。两端都在 API server，都是墙钟。
 
-这带来三个实际后果。第一，Prometheus 的 TTFT 包含了 EngineCore 采样完到 API server 收到这一段：输出线程编码、ZMQ 传输、output_handler 前面还没处理完的批次。API server CPU 打满时，这一段可以涨到几十毫秒，而 prefill_time 看不出来。第二，`queue_time + prefill_time` 不等于 TTFT，差值是“前端 → EngineCore”和“EngineCore → 前端”两段 IPC 加前端排队，这个差值本身就是一个很好的前端健康度指标。第三，被抢占的请求重新调度时 `scheduled_ts` 不会被覆盖（stats.py:577 只记第一次），所以 prefill_time 会把抢占后重新排队的时间也算进去，queue_time 反而偏小。
+这带来三个实际后果。第一，Prometheus 的 TTFT 包含了 EngineCore 采样完到 API server 收到这一段：输出线程编码、ZMQ 传输、output_handler 前面还没处理完的批次。API server CPU 跑满时，这一段可以涨到几十毫秒，而 prefill_time 看不出来。第二，`queue_time + prefill_time` 不等于 TTFT，差值是前端到 EngineCore 和 EngineCore 回前端这两段 IPC 加上前端排队，这个差值本身就是一个很好的前端健康度指标。第三，被抢占的请求重新调度时 `scheduled_ts` 不会被覆盖（stats.py:577 只记第一次），所以 prefill_time 会把抢占后重新排队的时间也算进去，queue_time 反而偏小。
 
 > 💡 **用差值定位瓶颈**：在 Grafana 上并排画 `rate(vllm:time_to_first_token_seconds_sum)` 和 `rate(vllm:request_queue_time_seconds_sum) + rate(vllm:request_prefill_time_seconds_sum)`（都除以对应的 \_count）。前者明显高于后者时，问题在 API server 或 IPC，不在调度和 GPU；两者贴得很紧但都很高时，看 queue_time 和 prefill_time 哪个大，分别对应 KV 不够和 prefill 预算不够。QUEUED 事件只在开着 log_stats 时记录，`--disable-log-stats` 会让后四个指标全部消失[[7]](https://docs.vllm.ai/en/latest/design/metrics/)。
 
-# 第 6 章 · 输出侧：分片、合并与背压
+# 第 6 章 输出侧：分片、合并与背压
 
 ![512 条输出切 4 片处理、片间让出事件循环；客户端读得慢，DELTA 在 collector 里合并](assets/04-request-path/fig-06.svg)
 
@@ -338,7 +338,7 @@ collector 只有一个槽位，没有队列。流式请求是 DELTA 模式，上
 | `--max-num-queued-tokens` | None | 还在 prefill 的 prompt token 总数超限返回 503，保 TTFT |
 | `--stream-interval` | 1 | 攒够 N 个 token 才推一次，减少 SSE chunk 数 |
 
-# 第 7 章 · 对照 SGLang：切在不同的位置
+# 第 7 章 对照 SGLang：切在不同的位置
 
 ![SGLang 拆出 detokenizer、调度器与 GPU 同进程；vLLM 拆出不碰 GPU 的 EngineCore](assets/04-request-path/fig-07.svg)
 
@@ -378,7 +378,7 @@ detokenize 的位置也有取舍。SGLang 把它放进独立进程，主进程�
 
 > 💡 **对比两边性能时先对齐前端**：vLLM 单卡默认 1 个 API server，SGLang 默认 1 个 tokenizer + 1 个 detokenizer。高并发压测里 vLLM 看起来“前端先饱和”，往往是因为 detokenize 和 HTTP 在一个进程里；给 vLLM 加 `--api-server-count 2` 后再比。SGLang 也有 `--tokenizer-worker-num` 多 tokenizer 模式，对比时把两边的前端进程数写进报告。
 
-# 第 8 章 · DP 选路
+# 第 8 章：DP 选路
 
 ![DP 选路：vLLM 默认按负载打分并惩罚 KV 吃紧的队列，SGLang 默认 round_robin](assets/04-request-path/fig-08.svg)
 
@@ -407,7 +407,7 @@ SGLang 的 DP 由一个独立的 DataParallelController 进程分发[[13]](https
 | MoE 宽 EP | 外部 LB 也要 coordinator | 空闲 rank 要陪跑 dummy batch 保持 all-to-all 同步（VLLM-11） |
 | 多轮对话、前缀很长 | 外部用前缀感知的 router | 内部 LB 不看前缀，同一会话可能落到不同 rank，缓存命中率下降 |
 
-# 第 9 章 · 这套结构是怎么来的
+# 第 9 章：这套架构的演进脉络
 
 ![2024 年 vLLM 只有 38% 时间在跑 GPU，之后三次改造都在解决这一个问题](assets/04-request-path/fig-09.svg)
 
@@ -421,7 +421,7 @@ v0.6.0 做了三件事。第一件是 PR #6883，把 API server 和引擎拆成�
 
 回头看这条线，每一次改造都在回答同一个问题：GPU 每步只要几毫秒，Python 侧的开销怎么藏起来。拆进程是把开销挪到别的核上，batch queue 是让开销和 GPU 并行，MRV2 是让一部分开销直接消失。SGLang 走了另一条路：它从一开始就用 overlap scheduler 让 CPU 和 GPU 重叠，把调度留在 GPU 进程里，靠零开销调度的工程细节压低 CPU 时间[[16]](https://arxiv.org/abs/2312.07104)。两条路最后收敛到了很接近的地方：深度为 2 的流水线，一个专门的进程处理文本。
 
-# 第 10 章 · 动手核对
+# 第 10 章：动手核对
 
 ## 10.1 进程和线程
 
@@ -455,12 +455,12 @@ curl -s localhost:8000/metrics | grep -E "^vllm:(time_to_first_token|request_que
 
 ## 10.3 读 sim_processes.py
 
-脚本里每条规则都标了出处。建议按这个顺序改参数看输出：默认 → `--tp 2`（多出 worker 和共享内存队列）→ `--dp 4`（多出 API server 和 coordinator）→ `--dp 4 --lb external --dp-rank 0`（coordinator 消失）→ 加 `--moe`（coordinator 回来）→ `--tp 4 --pp 2 --nnodes 2` 和加 `--node-rank 1`（远端 reader，从节点只有 worker）。每一步都能在 serve.py、parallel.py、core_client.py 里找到对应的 if 分支，`--trace` 会打印 23 步调用链的 GitHub 行号链接。
+脚本里每条规则都标了出处。建议按以下顺序改参数看输出：先看默认配置，再试 `--tp 2`（多出 worker 和共享内存队列）、`--dp 4`（多出 API server 和 coordinator）、`--dp 4 --lb external --dp-rank 0`（coordinator 消失）、追加 `--moe`（coordinator 回来），最后试 `--tp 4 --pp 2 --nnodes 2` 以及加上 `--node-rank 1`（远端 reader，从节点只有 worker）。每一步都能在 serve.py、parallel.py、core_client.py 里找到对应的 if 分支，`--trace` 会打印 23 步调用链的 GitHub 行号链接。
 
 > 📌 **核对清单**
 > - 能说出单卡、TP=N、内部 LB DP=N 时各有几个进程，以及每个进程叫什么、干什么。
 > - 知道 `VLLM_ENABLE_V1_MULTIPROCESSING=0` 只影响离线 LLM，不影响 vllm serve。
-> - 能画出前端 ↔ EngineCore 的四个 socket（ROUTER/DEALER、PUSH/PULL）和 EngineCore → worker 的共享内存环形缓冲。
+> - 能画出前端与 EngineCore 之间的四个 socket（ROUTER/DEALER、PUSH/PULL）和 EngineCore 到 worker 的共享内存环形缓冲。
 > - 看到 “No available shared memory broadcast block found” 时知道先去 dump 哪个进程。
 > - 能解释 batch_queue_size=2 时第 N+1 步为什么可以在第 N 步结果回来之前调度，以及结构化输出为什么会打断它。
 > - 知道 Prometheus TTFT 两端都在 API server、用墙钟。queue/prefill/decode 在 EngineCore、用单调钟。会用差值估算前端开销。
