@@ -1,6 +1,6 @@
 # VLLM-20｜生产｜读源码与提 PR：插件系统、测试与基准
 
-> 🎯 **这篇文档解决什么问题**：前 19 篇我们一直在用 vLLM，这一篇动手改它。改法有两种：一种不动上游代码，写个插件随包安装；另一种直接改源码，提 PR 合进主干。两种都会碰到同一类问题。插件为什么打了 7 行一样的日志？`VLLM_PLUGINS` 里多一个空格，路由为什么就没了？改一行代码，CI 会拉起多少个 GPU step？标题为什么被机器人拒了？改前改后各跑一次 bench，第二轮为什么快得离谱？我们按“插件 → 定位源码 → CI → PR 规范 → 基准”的顺序回答这些问题，每一处都对照 SGLang，给出源码行号和模拟器输出。
+> 🎯 **这篇文档解决什么问题**：前 19 篇我们一直在用 vLLM，这一篇动手改它。改法有两种：一种不动上游代码，写个插件随包安装；另一种直接改源码，提 PR 合进主干。两种都会碰到同一类问题。插件为什么打了 7 行一样的日志？`VLLM_PLUGINS` 里多一个空格，路由为什么就没了？改一行代码，CI 会拉起多少个 GPU step？标题为什么被机器人拒了？改前改后各跑一次 bench，第二轮为什么快得离谱？我们按插件、定位源码、CI、PR 规范、基准的顺序回答这些问题，每一处都对照 SGLang，给出源码行号和模拟器输出。
 >
 > **使用方式**：第 1–5 章讲插件，第 6 章讲从日志、参数、行为变化定位源码，第 7–9 章讲两边的 CI，第 10 章讲 PR 规范，第 11 章讲基准 A/B，第 12 章是动手清单和核对表。只写插件的话读前 5 章加第 12 章，准备提 PR 的话从第 6 章读起。
 >
@@ -12,16 +12,16 @@
 
 通用阅读案例从两个固定 revision 的 architectures 和 text_config.model_type 出发，沿模型注册找到稠密或 MoE 实现，再分别追 GDN 和全注意力。不要只凭仓库显示名猜实现类。
 
-插件、CI 和 CPU 测试中的小模型保留为低成本测试夹具，不作为通用部署主例。新增修改应补覆盖混合状态和专家分支的测试；只通过 import 或注册测试不能证明推理正确。
+插件、CI 和 CPU 测试中的小模型保留为低成本测试样例，不作为通用部署主例。新增修改应补覆盖混合状态和专家分支的测试；仅通过 import 或注册测试还不够，还须验证推理结果正确。
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
 1. **general 插件每个进程都要跑一次**。TP=4 的 `vllm serve` 首次启动时，`register()` 在 API server、modelinfo 子进程、EngineCore 和 4 个 worker 里各跑一次，共 7 次；SGLang 是 Engine 主进程、4 个 scheduler 和 detokenizer，共 6 次。register() 必须幂等。
-2. **`VLLM_PLUGINS` 只按逗号切，不 strip。**`"a, b"` 里的第二个名字是 `" b"`，匹配不上任何插件；`""` 解析成 `[""]`，什么都不加载。SGLang 先 strip 再丢掉空串，`""` 等于没设。
+2. **`VLLM_PLUGINS` 只按逗号切，不 strip**。`"a, b"` 里的第二个名字是 `" b"`，匹配不上任何插件；`""` 解析成 `[""]`，什么都不加载。SGLang 先 strip 再丢掉空串，`""` 等于没设。
 3. **endpoint 插件要显式放行**。没设 `VLLM_PLUGINS` 时只打一行提示，不挂路由；放行之后还要过 `required_tasks`。路由挂上之后，没有 engine 返回 503，worker 上没有对应方法返回 500。
 4. **插件出错时，vLLM 起不来，SGLang 照常起**。vLLM 的 general 插件 `func()` 外面没有 try；SGLang 每个插件包在 try 里，代价是插件缺席只留一行日志。
 5. **SGLang 有通用 hook，vLLM 没有**。SGLang 的 REPLACE 排在最里层，其余按注册顺序向外包，最后注册的最先执行。vLLM 改行为靠三条专用通道：ModelRegistry、`CustomOp.register_oot` 和 `--worker-extension-cls`。
-6. **vLLM 的 CI 按路径选 step**。改一行插件加载器会拉起 39 个 NVIDIA step，GPU·分钟上限 2175。改一个 .cu 文件触发 run_all，154 个 step，上限 7481。只改文档时整条流水线跳过。
+6. **vLLM 的 CI 按路径选 step**。改一行插件加载器会拉起 39 个 NVIDIA step，GPU 分钟上限 2175。改一个 .cu 文件触发 run_all，154 个 step，上限 7481。只改文档时整条流水线跳过。
 7. **依赖少写一个 .py，这个 step 就再也不会被那个文件触发**。匹配只认“相等”或“以 dep/ 开头”。0d6f92a 的 yaml 里有 10 条这样的依赖。
 8. **SGLang 把测试分配写在测试文件里**。文件顶部的 `register_*_ci()` 用 AST 解析，不执行；新加的 PR 测试，est_time × 卡数不能超过 1200，超出要挪去 nightly 或写 `ci-cost-override:`。
 9. **两边的 PR 标题规则互不兼容**。vLLM 只查“方括号标签 + 空格 + 描述”；SGLang 要求 `[Type] scope: title`，Type 只有 8 个。vLLM 要求每个 commit 带 DCO 签名，超过 500 行先开 RFC。
@@ -181,7 +181,7 @@ vLLM   CPU 机器没装插件                  → UnspecifiedPlatform
    vLLM 里 OOT 插件压过内置；SGLang 里平台插件只和平台插件比，指定 SGLANG_PLATFORM 时其余平台包的 general 插件也不加载
 ```
 
-SGLang 的平台插件只和平台插件比：没装插件时按 CPU→SAIL→CUDA→NPU→ROCm→XPU→MUSA→MPS 的顺序探测内置平台。装了插件且只有一个认领就用它。多个同时认领时报错，并提示设置 `SGLANG_PLATFORM` 指定。指定的平台没装，或者装了但 activate 返回 None，也直接报错。vLLM 没有对应的“指定平台”变量，`VLLM_TARGET_DEVICE=cpu` 只能短路到 CPU；同一台机器上装了两个会认领的 OOT 平台包，只能卸掉一个，或者让其中一个的 activate 读环境变量决定是否认领。
+SGLang 的平台插件只和平台插件比：没装插件时按 CPU、SAIL、CUDA、NPU、ROCm、XPU、MUSA、MPS 的顺序探测内置平台。装了插件且只有一个认领就用它。多个同时认领时报错，并提示设置 `SGLANG_PLATFORM` 指定。指定的平台没装，或者装了但 activate 返回 None，也直接报错。vLLM 没有对应的“指定平台”变量，`VLLM_TARGET_DEVICE=cpu` 只能短路到 CPU；同一台机器上装了两个会认领的 OOT 平台包，只能卸掉一个，或者让其中一个的 activate 读环境变量决定是否认领。
 
 # 第 5 章：SGLang 的 hook 与 vLLM 的三条通道
 
@@ -203,7 +203,7 @@ SGLang 的插件除了注册模型，还能对任意函数挂 hook，实现在 `
 
 第一组看出 BEFORE 和 AFTER 也是“层”：h3 最后注册，在最外层，最先执行；h1 最先注册，紧贴原函数，原函数一返回就执行。第二组说明 REPLACE 不受注册顺序影响，timer 先注册，仍然包在 REPLACE 外面，计时照样有效。第三组是三种混用。两个插件都对同一个函数注册 REPLACE 时，后注册的生效，hook_registry.py 119–130 行只打一条 “Multiple REPLACE hooks” 的 warning。这和 vLLM 同名 OOT op 冲突是同一类问题，vLLM 用 assert 拦下，SGLang 放行。REPLACE 还能直接换掉一个类，类级 REPLACE 会先于其他 hook 应用，后面挂在 类名.方法 上的 hook 解析到的是替换后的类。
 
-## 5.2 vLLM 为什么没有通用 hook
+## 5.2 vLLM 未提供通用 hook 的原因
 
 vLLM 把扩展点收窄成三条通道：换模型用 `ModelRegistry.register_model`，换算子用 `CustomOp.register_oot`（实例化时换类），给 worker 加方法用 `--worker-extension-cls`[[2]](https://docs.vllm.ai/en/latest/design/plugin_system/)[[3]](https://vllm.ai/blog/2025-11-20-vllm-plugin-system)。好处是扩展点有限、可以测试，上游重构时知道哪些接口不能动；代价是想改调度器的某个分支时没有官方入口，只能 monkey patch 或者提 PR。vLLM 博客也明确建议：插件里的 monkey patch 要尽量小，并且固定 vLLM 版本[[3]](https://vllm.ai/blog/2025-11-20-vllm-plugin-system)。经验上，需要 patch 的东西如果对其他用户也有用，提 PR 加一个正式扩展点通常比长期维护 patch 便宜。
 
@@ -259,7 +259,7 @@ bash locate.sh ci-steps                                  # 当前分支的改动
 
 vLLM 的 Buildkite 流水线由独立仓库 vllm-project/ci-infra 的 pipeline generator 生成[[10]](https://github.com/vllm-project/ci-infra/tree/eb2d628)。测试分配写在 vllm 仓库的 `.buildkite/test_areas/*.yaml`：每个 step 有 label、命令、GPU 类型、卡数、超时，还有一个 `source_file_dependencies` 列表。PR 来了，generator 拿到改动文件列表，逐个 step 判断要不要跑。0d6f92a 的快照里有 36 个 yaml、254 个 step，其中 82 个标了 optional，PR 默认不跑。
 
-判断规则在 buildkite_step.py 1001–1005 行和 1544–1561 行[[11]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/buildkite_step.py)：改动路径等于某个依赖，或者以 依赖/ 开头，就算命中；依赖前面加 `!` 表示排除，命中排除项的改动不算数。有三条额外规则：yaml 自己被改时，step.py 90–106 行会把 yaml 路径追加进它每个 step 的依赖，改 yaml 等于改了这些 step 的全部依赖。改动命中 `setup.py`、`CMakeLists.txt`、`csrc/` 下的 CUDA 源码、`requirements/cuda.txt` 等文件时触发 run_all（global_config.py 143–170 行）。改动只涉及文档时整条流水线跳过（pipeline_generator.py 486–501 行[[12]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/pipeline_generator.py)）。
+判断规则在 buildkite_step.py 1001–1005 行和 1544–1561 行[[11]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/buildkite_step.py)：改动路径等于某个依赖，或者以 `dep/` 开头，就算命中；依赖前面加 `!` 表示排除，命中排除项的改动不算数。有三条额外规则：yaml 自己被改时，step.py 90–106 行会把 yaml 路径追加进它每个 step 的依赖，改 yaml 等于改了这些 step 的全部依赖。改动命中 `setup.py`、`CMakeLists.txt`、`csrc/` 下的 CUDA 源码、`requirements/cuda.txt` 等文件时触发 run_all（global_config.py 143–170 行）。改动只涉及文档时整条流水线跳过（pipeline_generator.py 486–501 行[[12]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/pipeline_generator.py)）。
 
 ```text
 快照：254 个 step，82 个 optional（PR 默认不跑），21 个 AMD 原生
@@ -278,7 +278,7 @@ vLLM 的 Buildkite 流水线由独立仓库 vllm-project/ci-infra 的 pipeline g
 
 ## 7.2 读这张表
 
-改插件加载器拉起 39 个 step，其中大部分和插件无关：有 31 个默认 step 直接依赖整个 `vllm/`。vllm/ 下任何改动都会拉起它们。因为 `vllm/plugins/` 本身而命中的只有 platform-tests、plugin-tests-2-gpus 和几个编译相关的 step。改 KV connector 时 NVIDIA 侧一个都不跑，原因是那 31 个 step 几乎都带了 `!vllm/distributed/kv_transfer/` 排除项，KV connector 的测试在 AMD 镜像 step 里。“GPU·分钟上限”是 timeout × 卡数，实际耗时比它低，但可以用来比较两种改法的代价。
+改插件加载器拉起 39 个 step，其中大部分和插件无关：有 31 个默认 step 直接依赖整个 `vllm/`。vllm/ 下任何改动都会拉起它们。因为 `vllm/plugins/` 本身而命中的只有 platform-tests、plugin-tests-2-gpus 和几个编译相关的 step。改 KV connector 时 NVIDIA 侧一个都不跑，原因是那 31 个 step 几乎都带了 `!vllm/distributed/kv_transfer/` 排除项，KV connector 的测试在 AMD 镜像 step 里。“GPU 分钟上限”是 timeout × 卡数，实际耗时比它低，但可以用来比较两种改法的代价。
 
 ```text
 == diff：vllm/plugins/__init__.py tests/plugins_tests/test_platform_plugins.py
@@ -393,7 +393,7 @@ test/README.md 115–129 行规定：PR 新增的注册测试，在单个 backen
    最长分片 800 s，下界 max(最大单文件, 总和/3) = 800 s
 ```
 
-一个 suite 里的文件按 est_time 用 LPT（最长处理时间优先）分到若干台机器上：文件按耗时从大到小排，每次放到当前总耗时最小的分片。LPT 的最长分片不超过最优解的 4/3 − 1/(3m) 倍[[16]](https://doi.org/10.1137/0117039)，上面这个例子正好达到下界 max(最大单文件, 总和 / 分片数)。这也是 est_time 要写准的原因：写小了，某个分片会远超其他分片，整个 suite 的墙钟时间被它拖长。
+一个 suite 里的文件按 est_time 用 LPT（最长处理时间优先）分到若干台机器上：文件按耗时从大到小排，每次放到当前总耗时最小的分片。LPT 的最长分片不超过最优解的 4/3 − 1/(3m) 倍[[16]](https://doi.org/10.1137/0117039)，上面这个例子正好达到下界 max(最大单文件, 总和除以分片数)。这也是 est_time 要写准的原因：写小了，某个分片会远超其他分片，整个 suite 的墙钟时间被它拖长。
 
 两种组织方式的取舍：vLLM 把分配集中在 yaml 里，一眼能看到全部 step 和依赖，但新增测试要同时改两个地方，依赖写错就会出现第 8 章的漏跑；SGLang 把分配放进测试文件，新增测试只改一个文件，但每个 PR 都跑整个 suite，不按改动路径筛选，所以要靠 1200 秒的上限控制总量。
 
@@ -450,7 +450,7 @@ vLLM 要求每个 commit 都有 `Signed-off-by:`，即 DCO 签名（README.md 19
 
 vLLM 的 PR 触发 CI 要先打 `ready` 标签，或者由有权限的人评论 `/ci run`；失败了评论 `/ci retry`，只跑 AMD 用 `/amd-ci run`（README.md 345–365 行）[[13]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/contributing/README.md)。SGLang 新 PR 第一次跑用 `/tag-and-rerun-ci`，因为只加 `run-ci` 标签不会在当前 commit 上触发；作者本人可以用 `/rerun-failed-ci` 重跑失败的 workflow，`/rerun-test -c` 只重跑本 PR 新增或改动的测试文件。
 
-# 第 11 章 基准 A/B：第二轮为什么快得离谱
+# 第 11 章 基准 A/B：第二轮异常加速的原因
 
 ![同一服务、同一 seed 复跑 bench，数据量没超过 KV 容量时第二轮几乎全命中缓存](assets/20-contrib/fig-10.svg)
 
@@ -535,7 +535,7 @@ bash locate.sh ci-steps         # 这次改动会触发哪些 Buildkite step
 
 ## 12.4 源码阅读顺序
 
-[\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/plugins/__init__.py)（四个加载函数，160 行）→ [envs.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/envs.py) 1175–1179 行 → [\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/platforms/__init__.py) 240–292 行 → [worker_base.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/worker_base.py) 289、309–353 行 → [endpoint_plugins.md](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/design/endpoint_plugins.md) → [README.md](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/contributing/README.md)。CI 读 ci-infra 的 buildkite_step.py 和 pipeline_generator.py[[11]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/buildkite_step.py)[[12]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/pipeline_generator.py)。SGLang 读 `srt/plugins/__init__.py`、`hook_registry.py` 和 `test/README.md`[[4]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/plugins/__init__.py)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/plugins/hook_registry.py)[[14]](https://github.com/sgl-project/sglang/blob/8fabf5e/test/README.md)。
+依序阅读：[\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/plugins/__init__.py)（四个加载函数，160 行）；[envs.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/envs.py) 1175–1179 行；[\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/platforms/__init__.py) 240–292 行；[worker_base.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/worker_base.py) 289、309–353 行；[endpoint_plugins.md](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/design/endpoint_plugins.md)；[README.md](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/contributing/README.md)。CI 读 ci-infra 的 buildkite_step.py 和 pipeline_generator.py[[11]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/buildkite_step.py)[[12]](https://github.com/vllm-project/ci-infra/blob/eb2d628/buildkite/pipeline_generator/pipeline_generator.py)。SGLang 读 `srt/plugins/__init__.py`、`hook_registry.py` 和 `test/README.md`[[4]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/plugins/__init__.py)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/plugins/hook_registry.py)[[14]](https://github.com/sgl-project/sglang/blob/8fabf5e/test/README.md)。
 
 > 📌 **核对清单**
 > - general 插件的 `register()` 每个进程跑一次，TP=4 首次启动共 7 次；写成幂等，不做只该发生一次的副作用。

@@ -14,7 +14,7 @@
 
 通用 GPU 练习改用 MODEL_PROFILE=dense 或 moe，分别对应 Qwen3.8-27B 与 Qwen3.5-35B-A3B。两者都用 GDN 加全注意力；稠密与 MoE 指 FFN，和注意力类型是两个维度。先读 VLLM-02 的分项账本，再用 VLLM-01 启动、VLLM-03 压测。
 
-旧 Qwen3-8B 示意日志、Llama CPU 模拟器和 DeepSeek MLA 专项保留原模型与数值。VLLM-24 仍是 Qwen3-32B 历史实战，不能把它改称 MoE。新增双模型命令尚无 GPU 实测，旧图中的容量和时延也不代表新模型。
+旧 Qwen3-8B 示意日志、Llama CPU 模拟器和 DeepSeek MLA 专项保留原模型与数值。VLLM-24 仍是 Qwen3-32B 历史实战，不能把它改称 MoE。新增双模型命令尚无 GPU 实测，旧图中的容量和时延仅对应旧模型。
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
@@ -32,7 +32,7 @@ MODEL_PROFILE=moe TP=2 bash 01-first-server/serve.sh
 
 ![先跑通再读内核：四层路线，每层交一个能核对的产物](assets/00-index/fig-01.svg)
 
-# 第 1 章：这套系列怎么组织
+# 第 1 章：全系列组织结构
 
 ## 1.1 四级路线
 

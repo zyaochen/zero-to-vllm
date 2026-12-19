@@ -12,7 +12,7 @@
 
 当前通用入口用 MODEL_PROFILE=dense/moe；serve.sh 固定模型 revision，默认 localhost、8192 上下文，不自动打开工具调用或 reasoning 解析器。需要解析器时，先核对该模型聊天模板和引擎支持，再通过位置参数传入。24 GB 卡不能直接套用这两个 BF16 基座的启动配置。
 
-本章 90 秒、54.84 GiB、399312 token 等数字仍属于 Qwen3-8B 示意日志，未迁移为新模型实测。新模型须分别核对加载权重、全注意力 KV、GDN 状态和 runtime workspace；文本请求也不能证明视觉权重已被排除。
+本章 90 秒、54.84 GiB、399312 token 等数字仍属于 Qwen3-8B 示意日志，未迁移为新模型实测。新模型须分别核对加载权重、全注意力 KV、GDN 状态和 runtime workspace；仅发文本请求也无法确认视觉权重已被排除。
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
@@ -25,7 +25,7 @@ python3 smoke_test.py
 
 1. **pip 装完还差一步**。还要再跑一次 `vllm download-kernels` 预取 FlashInfer 的预编译 kernel。不跑这一步，Hopper 及更新的卡首次启动会现场编译，多花几分钟，Blackwell 上最明显[[1]](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)。还有一处，安装文档写的默认 CUDA 版本和代码里的不一致，以 `torch.version.cuda` 的实际输出为准。
 2. **首次启动的 90 秒里，有 41 秒花在 torch.compile 上**。第二次启动直接读编译缓存。容器部署时如果不把 `VLLM_CACHE_ROOT` 挂成卷，每次都要重新编译[[2]](https://docs.vllm.ai/en/latest/deployment/docker/)[[3]](https://vllm.ai/blog/2025-08-20-torch-compile)。
-3. **KV 容量是做减法剩下的余数，没有地方直接配置它**。先用 0.92 × 整卡显存得到总预算，再依次扣掉权重、非 torch 显存、激活峰值和 CUDA Graph 预估，剩下的才给 KV。54.84 GiB 除以每 token 144 KiB，得到 399,312 个 token。日志里的“9.75x”是按每条请求打满 40,960 token 算的，平均上下文 4K 时，同一个池子能装下大约 97 条。
+3. **KV 容量是做减法剩下的余数，没有地方直接配置它**。先用 0.92 × 整卡显存得到总预算，再依次扣掉权重、非 torch 显存、激活峰值和 CUDA Graph 预估，剩下的才给 KV。54.84 GiB 除以每 token 144 KiB，得到 399,312 个 token。日志里的“9.75x”是按每条请求占满 40,960 token 算的，平均上下文 4K 时，同一个池子能装下大约 97 条。
 4. **单卡也是两个进程：APIServer 和 EngineCore**。TP=4 时是六个，每张卡多一个 Worker。SGLang 的进程数恰好也是 3 和 6，但分工不同：它把反分词单独放进一个进程[[4]](https://docs.vllm.ai/en/latest/design/arch_overview/)[[5]](https://arxiv.org/abs/2312.07104)。排查卡死时，py-spy 要对准哪个 pid，取决于你清楚哪个进程在做什么。
 5. **从 SGLang 迁移过来，最容易在三个口径上出错**。vLLM 的 0.92 圈的是整张卡，SGLang 的 mem_fraction_static 只圈权重和 KV。推理段字段 vLLM 叫 `reasoning`，SGLang 叫 `reasoning_content`。`/health` 在 vLLM 里只检查引擎进程是否还活着，在 SGLang 里会真实生成一个 token[[6]](https://docs.sglang.io/docs/advanced_features/server_arguments)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/entrypoints/http_server.py)。
 6. **启动失败基本落在四类报错里，每一类对应一个不同的旋钮**。分别是：卡上空闲显存不够、权重加激活已经吃满预算、KV 装不下一条最长的请求、引擎在 600 秒内没有就绪。parse_startup_log.py 能识别这四类，并以退出码 1 结束，可以直接接进部署流水线。
@@ -79,14 +79,14 @@ vLLM 的启动日志信息量很大，读的时候应该把它当成一份带时
 
 | 阶段 | 示意日志时刻 | 耗时 | 可以 grep 的行 |
 |-|-|-|-|
-| 解析参数、读模型配置 | 10:15:03 → 10:15:09 | 6 s | `non-default args`、`Resolved architecture`、`Using max model len 40960` |
-| 拉起 EngineCore 进程 | 10:15:09 → 10:15:17 | 8 s | `Initializing a V1 LLM engine (v0.32.0) with config` |
-| 选 runner 和注意力后端 | 10:15:19 → 10:15:20 | 1 s | `Using V2 Model Runner`、`Using FLASH_ATTN attention backend` |
-| 加载权重 | 10:15:20 → 10:15:31 | 11.28 s | `Model loading took 15.27 GiB memory and 11.28 seconds` |
-| torch.compile | 10:15:31 → 10:16:13 | 41.09 s | `Dynamo bytecode transform time: 7.61 s`、`torch.compile took 41.09 s in total` |
-| 显存 profiling，分配 KV | 10:16:13 → 10:16:21 | 约 8 s | `Available KV cache memory: 54.84 GiB`、`GPU KV cache size: 399,312 tokens` |
-| 捕获 CUDA Graph | 10:16:21 → 10:16:30 | 7 s | `Graph capturing finished in 7 secs, took 0.68 GiB` |
-| API server 就绪 | 10:16:31 → 10:16:33 | 2 s | `init engine … took 59.73 s`、`Starting vLLM server on http://0.0.0.0:8000` |
+| 解析参数、读模型配置 | 10:15:03–10:15:09 | 6 s | `non-default args`、`Resolved architecture`、`Using max model len 40960` |
+| 拉起 EngineCore 进程 | 10:15:09–10:15:17 | 8 s | `Initializing a V1 LLM engine (v0.32.0) with config` |
+| 选 runner 和注意力后端 | 10:15:19–10:15:20 | 1 s | `Using V2 Model Runner`、`Using FLASH_ATTN attention backend` |
+| 加载权重 | 10:15:20–10:15:31 | 11.28 s | `Model loading took 15.27 GiB memory and 11.28 seconds` |
+| torch.compile | 10:15:31–10:16:13 | 41.09 s | `Dynamo bytecode transform time: 7.61 s`、`torch.compile took 41.09 s in total` |
+| 显存 profiling，分配 KV | 10:16:13–10:16:21 | 约 8 s | `Available KV cache memory: 54.84 GiB`、`GPU KV cache size: 399,312 tokens` |
+| 捕获 CUDA Graph | 10:16:21–10:16:30 | 7 s | `Graph capturing finished in 7 secs, took 0.68 GiB` |
+| API server 就绪 | 10:16:31–10:16:33 | 2 s | `init engine … took 59.73 s`、`Starting vLLM server on http://0.0.0.0:8000` |
 
 有两个细节决定了你会不会读错这张表。第一，torch.compile 并没有单独的“编译阶段”，它发生在 profiling 的第一次前向里。Dynamo 把模型的字节码转成 FX 图，Inductor 按 compile range (1, 8192) 生成 Triton kernel，这个上界就是 `max_num_batched_tokens`[[10]](https://docs.vllm.ai/en/latest/design/torch_compile/)。所以编译日志排在 `Available KV cache memory` 前面，改 `--max-num-batched-tokens` 会让编译缓存失效。第二，“拉起 EngineCore”的 8 秒主要花在新进程重新 import torch 和 vLLM 上。EngineCore 是独立进程，它和 APIServer 共享不了已经 import 的模块[[11]](https://docs.vllm.ai/en/latest/design/multiprocessing/)。
 
@@ -114,7 +114,7 @@ available_kv  = requested − non_kv − CUDA Graph 预估              = 72.87 
 
 非 torch 显存指 NCCL、cuBLAS workspace 这类不经过 PyTorch 分配器的开销。CUDA Graph 预估由 `profile_cudagraph_memory()` 实测得到。从 v0.21.0 起，这一项默认从 KV 预算里预先扣掉，日志里那句 `The current --gpu-memory-utilization=0.9200 is equivalent to --gpu-memory-utilization=0.9110 without CUDA graph memory profiling` 就是在提醒老用户：0.92 − 0.71 / 79.20 = 0.9110。如果想要回升级前同样大小的 KV，就把 util 提到 0.9290。实际捕获只用了 0.68 GiB，比预估少 0.03 GiB，这点差额留在池外，不会被 KV 拿走。
 
-GiB 换算成 token 时要用到模型结构。Qwen3-8B 有 36 层，GQA 下每层 8 个 KV 头，head_dim 为 128[[13]](https://arxiv.org/abs/2505.09388)[[14]](https://arxiv.org/abs/2305.13245)，每个 token 的 KV 是 36 × 8 × 128 × 2（K 和 V 各一份）× 2 字节 = 147,456 B，也就是 144 KiB。54.84 GiB 除以每块 16 token × 144 KiB，向下取整得到 24,957 块，合 399,312 个 token，这就是日志里的 `GPU KV cache size: 399,312 tokens`（[kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py)）。后面那个“9.75x”是 399,312 ÷ 40,960，含义是假设每条请求都打满 `max_model_len` 时最多能放几条。线上请求平均 4K 上下文的话，同一个池子能装大约 97 条，所以不能拿 9.75x 当并发上限。
+GiB 换算成 token 时要用到模型结构。Qwen3-8B 有 36 层，GQA 下每层 8 个 KV 头，head_dim 为 128[[13]](https://arxiv.org/abs/2505.09388)[[14]](https://arxiv.org/abs/2305.13245)，每个 token 的 KV 是 36 × 8 × 128 × 2（K 和 V 各一份）× 2 字节 = 147,456 B，也就是 144 KiB。54.84 GiB 除以每块 16 token × 144 KiB，向下取整得到 24,957 块，合 399,312 个 token，这就是日志里的 `GPU KV cache size: 399,312 tokens`（[kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py)）。后面那个“9.75x”是 399,312 ÷ 40,960，含义是假设每条请求都占满 `max_model_len` 时最多能放几条。线上请求平均 4K 上下文的话，同一个池子能装大约 97 条，所以不能拿 9.75x 当并发上限。
 
 SGLang 的算法是另一个方向。它先按公式预留出激活和 CUDA Graph 的显存，剩下的按 mem_fraction_static 分给权重和 KV 池；vLLM 是先实测、后做减法[[15]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py)。实测更贴合当下的模型和参数，代价是每次启动都要多跑一次 profiling，这也是 2.1 节里那 8 秒的来源。第 4 章会讲怎样把这一步跳过去。
 
@@ -197,7 +197,7 @@ MODEL_PROFILE=dense TP=2 bash serve.sh
 # MODEL_PROFILE=dense TP=2 bash serve.sh --gpu-memory-utilization 0.85 --max-model-len 8192
 ```
 
-serve.sh 从公共配置读取 MODEL 和 REVISION，默认监听 127.0.0.1、使用 8192 上下文，日志按模型和运行批次保存在 logs/。脚本不再默认传入 qwen3 reasoning parser、hermes 工具解析器或 qwen3 服务别名。启用解析器前，应核对当前模型模板、引擎版本和返回格式；额外参数通过脚本位置参数传入。原文使用的资料保留供核查：[reasoning outputs](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)、[tool calling](https://docs.vllm.ai/en/latest/features/tool_calling/)、[历史 parser 注册表](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/tool_parsers/__init__.py)。这些链接本身不能证明双模型已通过解析器测试。
+serve.sh 从公共配置读取 MODEL 和 REVISION，默认监听 127.0.0.1、使用 8192 上下文，日志按模型和运行批次保存在 logs/。脚本不再默认传入 qwen3 reasoning parser、hermes 工具解析器或 qwen3 服务别名。启用解析器前，应核对当前模型模板、引擎版本和返回格式；额外参数通过脚本位置参数传入。原文使用的资料保留供核查：[reasoning outputs](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)、[tool calling](https://docs.vllm.ai/en/latest/features/tool_calling/)、[历史 parser 注册表](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/tool_parsers/__init__.py)。这些链接仅作资料留存，双模型对解析器的支持仍需实测确认。
 
 ## 4.2 冒烟测试：六步，任何一步失败都返回非零退出码
 
@@ -231,7 +231,7 @@ python3 parse_startup_log.py sample_startup.log --json
     KV token       日志   399,312.00  账本   402,304.00  误差 -0.7%
 ```
 
-账本中的激活峰值和运行时开销含估算，误差小也不能证明配置正确。对账时逐项核对实际权重、精度、TP、其他进程占用、激活峰值和 Graph 显存；双模型还要检查 GDN 状态副本与混合页面对齐。1% 和 10% 都不作为统一验收阈值。下一篇给出分项计算，未经建模的部分单独记录。
+账本中的激活峰值和运行时开销含估算，单看误差小无法确认配置正确。对账时逐项核对实际权重、精度、TP、其他进程占用、激活峰值和 Graph 显存；双模型还要检查 GDN 状态副本与混合页面对齐。1% 和 10% 都不作为统一验收阈值。下一篇给出分项计算，未经建模的部分单独记录。
 
 ## 4.4 第二次启动：三种跳过办法
 
@@ -251,7 +251,7 @@ MODEL_PROFILE=dense TP=2 bash serve.sh \
 # startup plan 与混合状态恢复另行验证，本处不默认启用。
 ```
 
-# 第 5 章 调参与误区：默认值从哪来，换卡为什么会变
+# 第 5 章 调参与误区：默认值的来源与换卡变化
 
 ## 5.1 默认批大小按卡分档
 

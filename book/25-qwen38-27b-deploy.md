@@ -4,7 +4,7 @@
 >
 > **使用方式**：第 1 章先认识模型，第 2 章算六种 checkpoint 的字节，第 3 章算 GDN 固定状态，第 4 章是混合层块大小，第 5 章算全注意力 KV 和 1M YaRN。第 6 章是一张卡的分账，第 7 章看 4090 / 5090 / L40S 哪档起不来，第 8 章把 recipe 的真机记录和估算摆在一起，第 9 章是从 4090 到 B200 的全档排序，第 10 章讲自带 MTP 和外挂草稿，第 11 章是 decode 带宽估算，第 12 章是实验步骤，第 13 章是坑和看法，第 14 章是核对清单。正文里标「估算」的数字来自规划器，标「recipe 记录」的来自上游 guide 原文。第 12.4 至 12.10 节新增「用户提供实测」，记录双卡、每卡约 48 GiB 环境下的部署过程、近 128K 压测及 Prefix / MTP 对照；硬件规格与原始日志尚有待核对项。这三类数据分开阅读，源码常量按对应引用的版本核对。
 >
-> **代码**：[25-qwen38-27b-deploy](../25-qwen38-27b-deploy)。deploy_planner.py 有九个场景：ckpt 算六种 checkpoint 的字节并和 recipe 声明的 vram_minimum_gb 对账，state 算每条序列的 GDN 状态，block 算混合层块大小，kv 算全注意力层每 token 字节，mem 算每卡显存账，fit 列上游 recipe 记录，rank 把十六种配置排在一起，mtp 算草稿头开销和接受率口径，decode 做带宽估算。serve.sh 是九个真机档位的启动命令，bench.sh 是冒烟、recipe 口径、decode 并发扫描、长上下文和 MTP 接受率。46 个单测把常量钉在 config.json、六家 HF 仓库的 safetensors 合计和源码默认值上，`--scenario all` 的输出和 results/sim.txt 一致。规划器只用 Python 标准库，不需要 GPU，也不联网。原有真机数字注明来自上游 recipe；第 12.4 至 12.10 节另收用户提供的实测记录。编辑过程中未启动 GPU 服务或复测，新增命令仅作文本整理与静态检查，实测数字不代表编辑方独立复现。
+> **代码**：[25-qwen38-27b-deploy](../25-qwen38-27b-deploy)。deploy_planner.py 有九个场景：ckpt 算六种 checkpoint 的字节并和 recipe 声明的 vram_minimum_gb 对账，state 算每条序列的 GDN 状态，block 算混合层块大小，kv 算全注意力层每 token 字节，mem 算每卡显存账，fit 列上游 recipe 记录，rank 把十六种配置排在一起，mtp 算草稿头开销和接受率口径，decode 做带宽估算。serve.sh 是九个真机档位的启动命令，bench.sh 是冒烟、recipe 口径、decode 并发扫描、长上下文和 MTP 接受率。46 个单测把常量钉在 config.json、六家 HF 仓库的 safetensors 合计和源码默认值上，`--scenario all` 的输出和 results/sim.txt 一致。规划器只用 Python 标准库，不需要 GPU，也不联网。原有真机数字注明来自上游 recipe；第 12.4 至 12.10 节另收用户提供的实测记录。编辑过程中未启动 GPU 服务或复测，新增命令仅作文本整理与静态检查，这些实测数字未经编辑方独立复现。
 
 # 导读：先给结论
 
@@ -45,7 +45,7 @@ Qwen3.8-27B 是 27B 参数的稠密混合注意力模型，多模态。64 层里
 | 项 | Qwen3-32B（VLLM-24） | Qwen3.8-27B（本篇） |
 |-|-|-|
 | 结构 | 64 层全注意力 GQA | 48 层 GDN + 16 层全注意力 |
-| KV 头 / 头维 | 8 / 128 | 4 / 256（仅 16 层） |
+| KV 头与头维 | 8 / 128 | 4 / 256（仅 16 层） |
 | 每 token KV（bf16） | 256 KiB | 64 KiB（四分之一） |
 | 每序列固定状态 | 无 | 147 MiB（TP1，和长度无关） |
 | 原生上下文 | 32768，YaRN 到 131072 | 262144，YaRN 到 1M |
@@ -112,9 +112,9 @@ GDN 是线性注意力，第 t 个 token 不和前面所有 token 算注意力�
 
 单层 3132 KiB（conv 60 KiB 加状态 3072 KiB），48 层 146.8 MiB，取整 147。这条数和上下文多长完全没关系——32K 是 147 MiB，262K 也是 147 MiB，1M 还是 147 MiB。这正是 GDN 相对全注意力省显存的地方：全注意力那 16 层每多一个 token 多 64 KiB，线性注意力的 48 层一上来就是定额。
 
-## 3.1 prefix caching 为什么让它翻倍
+## 3.1 prefix caching 让固定状态翻倍的机制
 
-[config/cache.py 304–310](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/cache.py#L304) 的 mamba_cache_mode 从 enable_prefix_caching 推导：关着是 none，开了是 align。none 模式每条序列占 1+k 页状态（k 是草稿位数），align 模式占 2+k 页，多出来的一页给 checkpoint 对齐——FlashInfer 的 GDN prefill 后端按 64 token 一个 checkpoint 发状态，常量在 [gdn_attn.py 34](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backends/gdn_attn.py#L34)（FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64）。所以开 prefix caching 后 TP1 从 147 翻到 294 MiB，TP2 加 MTP k=3 时是 299→374 MiB。混合模型要不要默认开 prefix caching，要拿这份额外状态和实际前缀命中率一起算。
+[config/cache.py 304–310](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/cache.py#L304) 的 mamba_cache_mode 从 enable_prefix_caching 推导：关着是 none，开了是 align。none 模式每条序列占 1+k 页状态（k 是草稿位数），align 模式占 2+k 页，多出来的一页给 checkpoint 对齐——FlashInfer 的 GDN prefill 后端按 64 token 一个 checkpoint 发状态，常量在 [gdn_attn.py 34](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/attention/backends/gdn_attn.py#L34)（FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64）。所以开 prefix caching 后 TP1 从 147 翻到 294 MiB，TP2 加 MTP k=3 时从 299 升至 374 MiB。混合模型要不要默认开 prefix caching，要拿这份额外状态和实际前缀命中率一起算。
 
 还有一层容易漏：GDN 的时间状态强制 fp32（mamba_ssm_dtype），KV 量化到 fp8 不影响这 3 MiB/层。第 6 章算 KV 池时，GDN 状态要单独加，不能按 token 摊。
 
@@ -323,9 +323,9 @@ rank 场景把从 4090 到 B200 的配置排在一起（上下文按档标注，
    TP 必须满足 Q/KV/GDN 头数约束；本估算器只覆盖 TP1/2/4。2机×8卡的 TP16 不适用，不能推广为所有多机 TP 不可用。
 ```
 
-## 9.1 怎么用这张表
+## 9.1 按显存预算选型对照
 
-| 预算 | 配置 | serve.sh 档位 | 262K 原始预算 / 上下文 | 依据 |
+| 预算 | 配置 | serve.sh 档位 | 262K 原始预算与上下文 | 依据 |
 |-|-|-|-|-|
 | 24 GB | 无 verified 档 | — | 4090 NVFP4 起不来；INT4 262K 0.14、32K 1 条 | 估算 + recipe 名单 |
 | 32 GB | 1×5090 Inferact NVFP4，eager，32K | 5090-nvfp4 | 32K 预算 2 条（估算） | recipe 记录（32K eager 可起） |
@@ -634,7 +634,7 @@ systemctl status qwen38-main.service
 journalctl -u qwen38-main.service -n 100 --no-pager
 ```
 
-Type=simple 下，systemd 显示 active 只说明进程已启动，不代表模型和 HTTP 接口就绪。等待加载与编译结束后，再检查健康接口、模型列表、鉴权和生成请求。原记录的模型别名为 qwen3.8-27b-fp8 与 qwen-27b-prod。
+Type=simple 下，systemd 显示 active 仅说明进程已启动，模型和 HTTP 接口仍需等待加载与编译完成才就绪。等待加载与编译结束后，再检查健康接口、模型列表、鉴权和生成请求。原记录的模型别名为 qwen3.8-27b-fp8 与 qwen-27b-prod。
 
 ```bash
 # 在项目目录的可信终端加载变量；不要启用 set -x。
@@ -653,7 +653,7 @@ curl --fail http://127.0.0.1:9999/v1/chat/completions \
   -d '{"model":"qwen3.8-27b-fp8","messages":[{"role":"user","content":"请简要介绍自己。"}],"max_tokens":64,"temperature":0.7,"top_p":0.8,"top_k":20,"presence_penalty":1.5,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
-用户报告曾遇到 systemd 的 PATH 中找不到 ninja，导致 FlashInfer JIT 编译受阻。应先在服务账号的实际环境中核对 ninja 是否可用，再由管理员安装缺失工具；交互式终端能找到工具，不代表服务进程也能找到。Using default W8A8 Block FP8 kernel config 是性能配置提示，单凭这行不能认定服务启动失败。
+用户报告曾遇到 systemd 的 PATH 中找不到 ninja，导致 FlashInfer JIT 编译受阻。应先在服务账号的实际环境中核对 ninja 是否可用，再由管理员安装缺失工具；交互式终端能找到工具，服务进程在精简 PATH 下仍可能找不到。Using default W8A8 Block FP8 kernel config 是性能配置提示，单凭这行不能认定服务启动失败。
 
 ---
 
@@ -661,7 +661,7 @@ curl --fail http://127.0.0.1:9999/v1/chat/completions \
 
 以下数字均按用户原记录保留，未附原始 bench JSON、完整日志或重复试验。输出吞吐是整个测量窗口的汇总输出 token 速率，不能直接当作单请求解码速度。TTFT 与 TPOT 均为记录中的均值。
 
-| 输入 / 输出预算 | 并发 / 请求数 / 请求率 | 成功 / 失败 | 输出吞吐 tok/s | TTFT ms | TPOT ms |
+| 输入与输出预算 | 并发、请求数与请求率 | 成功与失败 | 输出吞吐 tok/s | TTFT ms | TPOT ms |
 |-|-|-|-|-|-|
 | 2048 / 512 | 4 / 100 / 4 req/s | 100 / 0 | 133.06 | 1080.70 | 27.95 |
 | 126976 / 2048 | 1 / 1 / 1 req/s | 1 / 0 | 18.55 | 42252.54 | 32.80 |
@@ -710,7 +710,7 @@ vllm bench serve "${common[@]}" \
 
 原稿将第一组称为“未启用 Prefix”。由于启动命令省略该开关，这里改称“原基线，Prefix 状态待日志确认”。保留第二组显式启用 Prefix 的记录，避免把两次几乎相同的结果解释成缓存失效。随机输入通常缺少可重复利用的长前缀，这组负载本身也不适合衡量前缀命中的收益。
 
-| 配置（用户记录） | 成功 / 失败 | 输出吞吐 tok/s | TTFT ms | TPOT ms | 报告接受率 |
+| 配置（用户记录） | 成功与失败 | 输出吞吐 tok/s | TTFT ms | TPOT ms | 报告接受率 |
 |-|-|-|-|-|-|
 | 原基线；Prefix 状态待核对 | 100 / 0 | 133.06 | 1080.70 | 27.95 | 不适用 |
 | 显式 Prefix；无 MTP | 100 / 0 | 132.74 | 1087.93 | 28.01 | 不适用 |

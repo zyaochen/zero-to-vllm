@@ -19,7 +19,7 @@
 1. **这个月的 PR 有一半以上署了 AI 的名字，代码重心搬进了按模型、按硬件分的目录**。1942 个 PR 里 1109 个带 AI co-author，按周从 45% 涨到 72%；增删行最多的目录是 `vllm/models`，占 23.6%。RFC #59665 把这件事写成了流程：专用优化只改扁平模型目录，一键合并，代价是同一模型在不同硬件上各有一份代码。
 2. **Model Runner V2 已经是唯一往前走的路径**。新特性（dspark、xpress、adaptive verification、PCP 等）只加在 V1 不支持清单里，设了 `VLLM_USE_V2_MODEL_RUNNER=0` 再用这些特性会直接 ValueError；同时删了 SP/AsyncTP、cascade attention、Medusa、Ray compiled graph 和 Python 3.10。
 3. **投机解码没有新增主力算法，补的是和别的特性一起开时的账**。EAGLE 和前缀缓存一起开会少命中一个块（#61589 用 lookahead 哈希补回），纯 prefill 步也在 draft（#62784 改成 K=0），batch-sharded sampling 下每个 rank 都存全量 draft logits（#63554 分片）。新方法 FLy 是有损的，只能 opt-in。
-4. **KV 在 GPU、CPU tier、远端存储和 P/D 对端之间流动，每一层都在补“谁拥有、何时释放、失败谁兜底”**。同步加载预算、可拒绝的晋升、lock/unlock、显式 transfer_mode、容错下的块泄漏，都是把隐式假设变成接口。
+4. **KV 在 GPU、CPU tier、远端存储和 P/D 对端之间流动，每一层都在补“谁拥有、何时释放、失败由谁接管”**。同步加载预算、可拒绝的晋升、lock/unlock、显式 transfer_mode、容错下的块泄漏，都是把隐式假设变成接口。
 5. **专用 kernel 的倍数到端到端大多只剩个位数，而且全是 opt-in**。DSv4.1-Flash 在 GB300 上 decode step 快 18.3%，整机吞吐只多 1–6%；MI355X mono decode 每层 kernel 1.10–2.18x，decode 只多 7–9%。读这类 PR 先找开关、启用条件和端到端口径。
 
 ![30 天、1942 个 PR：vLLM 主干在五条线上同时收口](assets/21-frontier-month/fig-01.svg)
@@ -213,7 +213,7 @@ return True
 
 ![use_v2_model_runner：两个特性强制 V2，V1 清单里的特性直接拒绝启动](assets/21-frontier-month/fig-05.svg)
 
-收口的另一半是删除。标题命中删除 / 弃用的 PR，vLLM 79 条、SGLang 83 条，体量差不多，删的东西性质不同。vLLM 这个月删的大多是 MRV2 不支持、继续维护又要在两个 runner 里各写一份的东西：
+收口的另一半是删除。标题命中删除或弃用的 PR，vLLM 79 条、SGLang 83 条，体量差不多，删的东西性质不同。vLLM 这个月删的大多是 MRV2 不支持、继续维护又要在两个 runner 里各写一份的东西：
 
 - #60517[[17]](https://github.com/vllm-project/vllm/pull/60517) 删掉基于 torch.compile 的 sequence parallelism 和 AsyncTP，−4797 行。理由两条：MRV2 不支持，项目在减少对 torch.compile 的依赖。模型代码里手写的 SP 不受影响。
 - #61126[[18]](https://github.com/vllm-project/vllm/pull/61126) 删掉 cascade attention，−1764 行。PR 列了删除前的状态：默认就是关的，FlashInfer 上硬禁用，异步投机解码、DBO、batch invariance、CPU 上强制禁用，大多数后端不支持，但每步还要做一次调度扫描，还挂着 5 个未合并的修复。插件接口保留为弃用的空操作，[model.py 316](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/model.py#L316) 的 `disable_cascade_attn` 标成 Deprecated，v0.33.0 移除。
@@ -296,7 +296,7 @@ def num_hash_lookahead_tokens(self) -> int:
    2026-10-12 #60945 +3/-0 [Bugfix] Fix out-of-bounds lookahead in adaptive block verification (#60945)
 ```
 
-## 2.4 KV 状态协议：谁拥有、何时释放、失败谁兜底
+## 2.4 KV 状态协议：归属、释放时机与失败接管
 
 VLLM-14 讲过 OffloadingConnector 和分层卸载[[43]](https://vllm.ai/blog/2026-01-08-kv-offloading-connector)[[44]](https://vllm.ai/blog/2026-09-10-tiered-kv-offloading)，VLLM-15 讲过 NIXL 和 P/D。这个月 KV offload / 分层的标题 72 条（SGLang 12 条），KV connector / PD 92 条（SGLang 135 条）。从 GPU 块到 CPU tier，再到远端存储和 P/D 对端，每一段都有 PR 在补协议：原来靠“时序上碰巧不会出问题”的地方，变成了显式的预算、锁、事件和配置项。
 
@@ -314,7 +314,7 @@ VLLM-14 讲过 OffloadingConnector 和分层卸载[[43]](https://vllm.ai/blog/20
 
 #58168[[47]](https://github.com/vllm-project/vllm/pull/58168) 把 `OffloadingManager.lock() / unlock()` 公开出来。PR 的论证是：`prepare_load()` 假设它的 key 已经被 `lookup()` 确认在 tier 里，调用方必须能把两次调用放在同一把锁里，方法内部各自加锁做不到这一点。第一个用户是 p2p tier：它要回应远端对等实例的查询，原来控制面只在 `on_schedule_end` 推进，对端的一次查询要等到模型步边界，饱和的 rank 上就是几秒；现在 tier 可以声明 `needs_control_plane_thread`，在调度线程之外推进。
 
-UMBP 是 AMD MORI 的多级存储方案，RFC #57187[[48]](https://github.com/vllm-project/vllm/issues/57187) 计划拆成 10 个 PR，这个月合了前 4 个：#61789[[49]](https://github.com/vllm-project/vllm/pull/61789) 共享 connector、运行时契约和请求生命周期，#61790[[50]](https://github.com/vllm-project/vllm/pull/61790) 契约测试，#61791[[51]](https://github.com/vllm-project/vllm/pull/61791) 共享查找、传输、混合缓存和可观测性，#61792[[52]](https://github.com/vllm-project/vllm/pull/61792) 异步查找、事件和指标的测试。10 个里有两个是纯测试 PR，先把契约钉住再接实现。
+UMBP 是 AMD MORI 的多级存储方案，RFC #57187[[48]](https://github.com/vllm-project/vllm/issues/57187) 计划拆成 10 个 PR，这个月合了前 4 个：#61789[[49]](https://github.com/vllm-project/vllm/pull/61789) 共享 connector、运行时接口约定和请求生命周期，#61790[[50]](https://github.com/vllm-project/vllm/pull/61790) 接口规范测试，#61791[[51]](https://github.com/vllm-project/vllm/pull/61791) 共享查找、传输、混合缓存和可观测性，#61792[[52]](https://github.com/vllm-project/vllm/pull/61792) 异步查找、事件和指标的测试。10 个里有两个是纯测试 PR，先把接口约定钉住再接实现。
 
 ### P/D 对端：显式 transfer_mode，失败时先收齐再抛
 
@@ -401,7 +401,7 @@ async fn not_supported(method: Method, path: MatchedPath) -> (StatusCode, Json<E
 
 倍数被稀释的原因并不神秘：decode step 只是一步的一部分，调度、采样、通信、前端都不变。专用路径只在小 batch 或特定并行度下生效，超出范围就回到通用路径。有的优化（fp8 KV）用 TTFT 换容量。读到“2x”时，先找同一个 PR 里的端到端那一行。
 
-## 2.7 SGLang 怎么做
+## 2.7 SGLang 同期做法
 
 同一个窗口，SGLang[[76]](https://github.com/sgl-project/sglang) 截到 1ab008f5，2135 个提交、413 名作者。两个项目把力气花在了不同的地方：
 
@@ -448,7 +448,7 @@ async fn not_supported(method: Method, path: MatchedPath) -> (StatusCode, Json<E
 | [factory.py 126](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/factory.py#L126) | NixlConnector 的 `transfer_mode` | 非 pull / push 直接报错 |
 | [dp_utils.py 44](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/dp_utils.py#L44) | K=0 跳过 draft 的 DP 同步 | 所有 rank 都满足才跳过 |
 | [cli_args.py 329](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/common/cli_args.py#L329) | `allowed_origins` | 默认空列表，浏览器跨域访问关闭 |
-| [envs.py 78、87](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/envs.py#L78) | 单请求媒体解码 / 下载总预算 | 715,827,880 字节和 256 MB |
+| [envs.py 78、87](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/envs.py#L78) | 单请求媒体解码与下载总预算 | 715,827,880 字节和 256 MB |
 | [envs.py 168](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/envs.py#L168) | `VLLM_USE_RUST_FRONTEND` | 默认 False |
 | [envs.py 317](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/envs.py#L317) | `VLLM_USE_V2_MODEL_RUNNER` | 类型是 `bool \| None`，None 才走自动判定 |
 | [routes.rs 72](https://github.com/vllm-project/vllm/blob/0d6f92a/rust/src/server/src/routes.rs#L72) | `not_supported` | 未实现路由返回 501，不再是 404 |
@@ -477,7 +477,7 @@ python3 month_review.py --grep "lookahead|sync_load|decode_backend"
 python3 -m unittest test_month_review -v        # 17 个测试
 ```
 
-`--split` 换一个日期，覆盖率就换一个样子。以 v0.31.0 的发布日 10-05 为界，前段 356 个 PR 覆盖 149 个（41.9%），后段 1586 个覆盖 184 个（11.6%）；以 10-12 为界，后段只剩 0.9%。原因是 v0.32.0 的分支点在 10-12 前后，之后合并的 PR 要等 v0.33.0 才会被写进说明。`--grep` 只匹配标题，同一件事的修复 PR 标题里不一定有关键词：上面这条命令只找到 #61589 和 #60945 两条，#61961 的标题里没有 `sync_load`，#61868 的标题里也没有 `decode_backend`。用 grep 找候选，再到 PR 里确认，是这个工具的正确用法。
+`--split` 换一个日期，覆盖率就换一个样子。以 v0.31.0 的发布日 10-05 为界，前段 356 个 PR 覆盖 149 个（41.9%），后段 1586 个覆盖 184 个（11.6%）；以 10-12 为界，后段只剩 0.9%。原因是 v0.32.0 的分支点在 10-12 前后，之后合并的 PR 要等 v0.33.0 才会被写进说明。`--grep` 只匹配标题，同一件事的修复 PR 标题里可能不含关键词：上面这条命令只找到 #61589 和 #60945 两条，#61961 的标题里没有 `sync_load`，#61868 的标题里也没有 `decode_backend`。用 grep 找候选，再到 PR 里确认，是这个工具的正确用法。
 
 ```text
 -- v0.31.0（发布 2026-10-05）：正文引用 510 个 PR，亮点段 57 个，其中合并在窗口内 22 个
@@ -567,11 +567,11 @@ vllm serve <model> --speculative-config '{"method":"medusa",...}'   # Speculativ
 
 **PR 里的数字和合进来的代码不是一个版本。**#61961 的 TTFT 数字是旧的按请求 token 上限测的，合进来的是按步字节预算加独立 stream。#61868 的端到端数字是特定镜像加特定配方测的。引用 PR 数字之前先读 PR 描述的最后一段，作者通常把这类说明写在那里。
 
-**显式设了 env 就没有回退。**`VLLM_USE_V2_MODEL_RUNNER=1` 碰上 V2 不支持的特性会报错，`=0` 碰上 dspark、PCP、batch-sharded sampling 也会报错。只有不设 env，vLLM 才替你选。很多部署脚本是在 MRV2 刚出来时加的 env，现在该删掉了。
+**显式设了 env 就没有回退**。`VLLM_USE_V2_MODEL_RUNNER=1` 碰上 V2 不支持的特性会报错，`=0` 碰上 dspark、PCP、batch-sharded sampling 也会报错。只有不设 env，vLLM 才替你选。很多部署脚本是在 MRV2 刚出来时加的 env，现在该删掉了。
 
 **默认值变好了，但不是每个指标都变好**。GLM-5.3 在 SM100 上默认 fp8 KV，KV 容量翻倍，吞吐 +2–6%，TTFT 却 +7–11%。对 TTFT 有 SLO 的服务，要显式写 `--kv-cache-dtype bfloat16` 才能回到原来的行为，写 auto 恰好会触发 fp8，而这个默认值不在任何发行说明里。
 
-**删掉的特性在配置里还留着。**`disable_cascade_attn` 现在是空操作，v0.33.0 起会报未知参数；`method="medusa"`、三个 `VLLM_USE_RAY_COMPILED_DAG_*` 环境变量、Python 3.10、CUDA 12.9 wheel 已经没了。配置仓库里 grep 一遍这些名字，比上线后排查快。
+**删掉的特性在配置里还留着**。`disable_cascade_attn` 现在是空操作，v0.33.0 起会报未知参数；`method="medusa"`、三个 `VLLM_USE_RAY_COMPILED_DAG_*` 环境变量、Python 3.10、CUDA 12.9 wheel 已经没了。配置仓库里 grep 一遍这些名字，比上线后排查快。
 
 ## 5.2 我的看法
 

@@ -26,7 +26,7 @@ DeepSeek-V4.1-Flash 的 checkpoint、硬件选择和日志仍按原模型保存�
 
 和前面各章的关系：VLLM-05 讲 KV cache 的显存账，这里是同一套算法套在 V4.1 的五种 cache 上。VLLM-06 讲 attention 后端怎么选，第 2 章是它在 SM89 / SM90 / SM120 上的结果。VLLM-11 讲 MoE 和 EP，这里的 MXFP4 MoE 后端选择是它的延伸。VLLM-13 讲投机解码，DSpark 的接受长度直接决定第 5 章的速度估算。VLLM-22 讲 DeepSeek 组件怎么进 vLLM，这一篇只关心一件事：这些组件在手上的卡能开哪些、开了以后跑多快。
 
-# 第 1 章 问题：614 GB 显存的账怎么算
+# 第 1 章 问题：614 GB 显存账本拆解
 
 ## 1.1 checkpoint 的五块
 
@@ -387,7 +387,7 @@ H20 上目前没有 vLLM 的公开实测，能找到的是 SGLang 的 issue #463
 
 # 第 5 章：估算和实测放在一起
 
-## 5.1 decode 估算怎么算
+## 5.1 decode 带宽估算方法
 
 decode 一步要读的字节 = 稠密部分 8.73 GB / TP + 命中的专家 × 18.8 MB × 40 层 / TP。一步有 bs × (1 + 草稿数) 个 token，每个 token 选 6 个专家，按均匀路由算期望命中多少个不同专家：bs1 时 6 个 token 命中 35.6 个，bs8 时 48 个 token 命中 204.7 个。每步时间 = HBM 字节 /（带宽 × 0.6）+ 卸载字节 / PCIe 带宽 + 每层两次 all-reduce + 固定 2 ms。DSpark 每步接受 4.2 个草稿，每步出 5.2 个 token：
 

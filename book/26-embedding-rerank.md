@@ -37,7 +37,7 @@
 
 # 第 2 章 起服：六个模型各要什么参数
 
-## 2.1 引擎怎么认出池化模型
+## 2.1 引擎识别池化模型的判定顺序
 
 vLLM 的 `--runner` 默认是 auto。判定顺序是：先看仓库里有没有 sentence-transformers 的 modules.json，有就判成 pooling（`vllm/config/model.py:1296`，注释写的是 “Some Sentence Transformers models use \*ForCausalLM archs”）；再查架构注册表。Qwen3-Embedding 的 config.json 写的是 Qwen3ForCausalLM，靠 modules.json 才被认出来，所以本篇统一显式写 `--runner pooling`，避免换了镜像或离线目录缺文件时退回生成模式。
 
@@ -54,7 +54,7 @@ vLLM 的 `--runner` 默认是 auto。判定顺序是：先看仓库里有没有 
 
 矩阵乘参数是按 config.json 逐项累加的，只算注意力投影和 MLP，不含词表 embedding：embedding 是按行查表，每步只读用到的几行。embedding 和 rerank 也都不需要整张 lm_head。
 
-## 2.3 Qwen3-Reranker 为什么要改架构
+## 2.3 Qwen3-Reranker 改写分类头的原理
 
 Qwen3-Reranker 发布的是一个普通的因果语言模型，打分方式是让模型判断「文档是否满足 query」，取下一个 token 是 yes 和 no 的概率。vLLM 把它改造成单行分类头：加载权重时取 lm_head 里 yes 和 no 两行，相减后作为 score 层的权重，然后删掉整张 lm_head（`vllm/model_executor/models/adapters.py:566`）。这一行算出的是 logit(yes) − logit(no)，过 sigmoid 后正好等于 P(yes) / (P(yes) + P(no))。这样每个句对只多算一个 1024 维的点积，不用投影到 15 万的词表上。
 
@@ -74,9 +74,9 @@ Qwen3-Reranker 发布的是一个普通的因果语言模型，打分方式是�
 - 因果注意力配 MEAN 或 CLS 池化：两样都不支持。
 - 因果注意力配 LAST 池化（以及取最后一个位置的分类头）：两样都支持。因果注意力下前缀的 KV 与后文无关，分块和复用都成立。
 
-启动后还有一道兜底：引擎核心收集各 worker 的 KV spec，只要有一层标了 `non_causal`，就强制关掉这两项，并打日志 “Disabling chunked prefill: model has non-causal attention layers.”（`vllm/v1/engine/core.py:274`）。手动用参数打开不支持的开关时，`arg_utils.py:3076` 会警告 “This model does not officially support chunked prefill”。
+启动后还有一道保护检查：引擎核心收集各 worker 的 KV spec，只要有一层标了 `non_causal`，就强制关掉这两项，并打日志 “Disabling chunked prefill: model has non-causal attention layers.”（`vllm/v1/engine/core.py:274`）。手动用参数打开不支持的开关时，`arg_utils.py:3076` 会警告 “This model does not officially support chunked prefill”。
 
-## 3.2 不分块时预算怎么定
+## 3.2 不分块时的每步预算规则
 
 每步 token 预算 `max_num_batched_tokens` 的默认值按显存和卡名分档：显存不少于 70 GiB 且不是 A100 的卡，API server 默认 8192；A100 和小显存卡是 2048（`vllm/engine/arg_utils.py:2995` 起）。不开 chunked prefill 时，预算会被抬到 max(max_model_len, 默认值)（`:3202`），保证最长的一条输入能整条放进一步。bge-m3 的 max_model_len 是 8192，所以在 A100 上它的预算也是 8192，而 Qwen3-Embedding 在 A100 上只有 2048，长输入会被切成多块跨步算。
 
@@ -218,12 +218,6 @@ bash serve_pool.sh bench_rr 100
 4. Qwen3-Reranker 模板的 token 数（61 / 4 / 9）是用 Qwen3-0.6B 的 tokenizer 对默认 instruction 数的；改了 instruction 或换了 tokenizer 要重数。
 5. Qwen3-Embedding 是否适合截到 256 维、召回损失多少，本篇没有测，以模型卡和自己的评测集为准。
 6. 模型结构取自 Hugging Face main 分支的 config.json，2026 年 11 月 19 日读取。
-
-# 修订记录
-
-| 版本 | 日期 | 变更 |
-|-|-|-|
-| v1 | 2026-11-19 | 首版。源码基线 vllm 0d6f92a、sglang 8fabf5e；账本由 sim_pool.py 生成，16 个单测通过；GPU 实验未跑。 |
 
 # 参考文献
 

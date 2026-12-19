@@ -12,7 +12,7 @@
 
 gpu_cudagraph_modes.sh 通过 MODEL_PROFILE 选模型，并固定 revision。分别保存全注意力、GDN prefill/decode 的编译和捕获日志；MoE 另看专家 kernel 与通信是否进入捕获范围。
 
-FULL、PIECEWISE 等档位要以实际降级日志为准。只看到 CUDA Graph 初始化成功不能证明所有路径都被捕获。原 CPU 捕获尺寸模拟继续解释档位生成，不推断两个新模型的真实启动秒数或显存。
+FULL、PIECEWISE 等档位要以实际降级日志为准。仅凭 CUDA Graph 初始化成功，无法确认所有执行路径都已被捕获。原 CPU 捕获尺寸模拟继续解释档位生成，不推断两个新模型的真实启动秒数或显存。
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
@@ -21,12 +21,12 @@ FULL、PIECEWISE 等档位要以实际降级日志为准。只看到 CUDA Graph 
 3. **两层 wrapper，一个运行时开关**。FULL 的 `CUDAGraphWrapper` 套在整个模型外，PIECEWISE 的套在每个编译段外。每一步 runner 把模式和 `BatchDescriptor` 写进 forward context，只有模式对上的那一层会捕获或回放，其他层直通。
 4. **每一步只问两件事：是不是纯 decode，token 数能补到哪个尺寸**。H100 默认 51 个尺寸，最大 512；纯 decode 37 条补到 40 走 FULL，同样 37 token 的混合 batch 补到 40 走 PIECEWISE，超过 512 一律 eager。SGLang decode 默认 36 个尺寸，最大 256，单位是请求数。
 5. **padding 只在小 batch 显著**。decode 1–32 均匀分布时，vLLM 默认补 17.2% 的空 token，SGLang 14.2%，`--performance-mode interactivity` 把 1–32 每个都录，降到 0；到 1–256 均匀分布，三者都在 2–3%。
-6. **你要的模式不一定是你拿到的**。注意力后端声明自己能在图里跑到什么程度（ALWAYS / UNIFORM_BATCH / UNIFORM_SINGLE_TOKEN_DECODE / NEVER），vLLM 取所有层的最小值降级：FlashInfer 要 FULL 拿到 F&P，投机解码 q=4 时只剩 PIECEWISE；关了 VLLM_COMPILE 就没有分段图可退，F&P 变 FULL_DECODE_ONLY。
+6. **请求的模式与最终生效的模式可能不同**。注意力后端声明自己能在图里跑到什么程度（ALWAYS / UNIFORM_BATCH / UNIFORM_SINGLE_TOKEN_DECODE / NEVER），vLLM 取所有层的最小值降级：FlashInfer 要 FULL 拿到 F&P，投机解码 q=4 时只剩 PIECEWISE；关了 VLLM_COMPILE 就没有分段图可退，F&P 变 FULL_DECODE_ONLY。
 7. **-O 是一组旋钮的打包**。O2 是默认（VLLM_COMPILE + F&P + 几个融合 pass），O1 只有 PIECEWISE，O0 不编译不录图；`--enforce-eager` 和 O0 相近，但还会关掉 JIT warmup。
 8. **F&P 要录 51 张整图 + 约 1887 张分段图，LoRA 再乘以情况数**。max_loras 4 时键数翻倍，开 `specialize_active_lora` 变 5 倍。图的显存从 v0.21.0 起默认在 profile 阶段估算并从 KV 预算里扣掉：每种模式只真录最大的两个尺寸，其余线性外推。
 9. **还有第三条路**。SGLang 在 CUDA 上 prefill 默认用 breakable graph：不靠编译器切图，捕获时遇到不能进图的算子就结束当前图、eager 跑完再开新图。vLLM 受它启发加了 `BreakableCUDAGraphWrapper`，默认关，部分新架构自动开。MRv2 把输入准备和采样也搬到 GPU 上，消掉每步的 CPU-GPU 同步。
 
-# 第 1 章 为什么要录图：model runner 的一步
+# 第 1 章 录图的动机：model runner 的一步
 
 ## 1.1 小 batch 的瓶颈在 CPU
 
@@ -121,7 +121,7 @@ CUDAGraphWrapper.__call__ (cuda_graph.py:235)
       entry.graph.replay()                    # 之后：回放
 ```
 
-## 3.2 为什么要全局共享显存池
+## 3.2 全局共享显存池的作用
 
 每张图录制时用到的中间张量都分配在图的私有显存池里。51 个尺寸 × 37 段，如果每张图一个池，显存会爆。vLLM 让所有图共用一个池，并且从大到小录：大尺寸的图先占好显存，小尺寸的图复用这些块。输出只存弱引用，也是为了让下一张图能复用上一张图的输出缓冲。这样做成立的前提是图之间严格串行回放、上一张图的输出在下一张图开始前已经被消费，model runner 的单流执行保证了这一点。
 
@@ -335,7 +335,7 @@ LoRA 的 kernel（Punica 的 SGMV / BGMV 这一类[[14]](https://arxiv.org/abs/2
   捕获顺序：PIECEWISE 先、FULL 后，各自从大到小，小图复用大图留下的显存池
 ```
 
-用第 2 个外推、跳过第 1 个，是因为共享池里最大那张图占了大头，后面的小图主要是增量。日志里有三行要看：`Profiling CUDA graph memory: PIECEWISE=… FULL=…` 是估算值。`Available KV cache memory: … GiB` 是扣完之后给 KV 的。`Graph capturing finished in … secs, took … GiB` 是实际录完的占用。估算和实际差得多时，worker 会建议你把 `gpu_memory_utilization` 调高大约 估算 / 总显存 那么多，以拿回升级前的 KV 容量；或者设 `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0` 回到旧行为[[15]](https://docs.vllm.ai/en/latest/configuration/env_vars/)。
+用第 2 个外推、跳过第 1 个，是因为共享池里最大那张图占了大头，后面的小图主要是增量。日志里有三行要看：`Profiling CUDA graph memory: PIECEWISE=… FULL=…` 是估算值。`Available KV cache memory: … GiB` 是扣完之后给 KV 的。`Graph capturing finished in … secs, took … GiB` 是实际录完的占用。估算和实际差得多时，worker 会建议你把 `gpu_memory_utilization` 调高大约估算值除以总显存的幅度，以拿回升级前的 KV 容量；或者设 `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0` 回到旧行为[[15]](https://docs.vllm.ai/en/latest/configuration/env_vars/)。
 
 这本账直接连着 VLLM-07 的 KV 容量：同一张卡，F&P 比 FULL_DECODE_ONLY 多录 1887 张分段图，KV 就少一点。PD 分离的 decode 实例只跑纯 decode，用 FULL_DECODE_ONLY 能把这部分显存还给 KV cache，这是设计文档推荐它的原因[[8]](https://docs.vllm.ai/en/latest/design/cuda_graphs/)。SGLang 有 `--enable-profile-cuda-graph` 打印每个尺寸的录制开销，显存余量则靠 `mem_fraction_static` 按显存档位预留[[12]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py)。
 
@@ -384,7 +384,7 @@ vLLM 早期只录 decode 的整图，prefill 一律 eager，`--enforce-eager` �
 | `VLLM_CACHE_ROOT` / `VLLM_DISABLE_COMPILE_CACHE` | \~/.cache/vllm / 0 | 编译缓存位置与开关 | 镜像里预置缓存；调试编译 |
 | `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS` | 1 | 图显存从 KV 预算里扣 | 升级后 KV 变少、想要旧行为时设 0 |
 | `VLLM_USE_BREAKABLE_CUDAGRAPH` | 0（部分架构自动开） | breakable 录图 | 模型不能被 Dynamo 完整追踪时 |
-| SGLang `--cuda-graph-max-bs` / `--cuda-graph-bs` | 按显存档位 | decode 最大尺寸 / 显式列表 | 高并发、或显存紧 |
+| SGLang `--cuda-graph-max-bs` / `--cuda-graph-bs` | 按显存档位 | decode 最大尺寸或显式列表 | 高并发、或显存紧 |
 | SGLang `--cuda-graph-backend-decode/prefill` | full / breakable | full、breakable、disabled | 对照实验 |
 | SGLang `--disable-cuda-graph` | 关 | 整体关闭 | 排查 |
 
@@ -418,7 +418,7 @@ MODEL_PROFILE=moe OUT=results/moe/startup-run-01 bash gpu_cudagraph_modes.sh sta
 
 ## 10.5 读源码的顺序
 
-config/compilation.py 37、53（两个枚举）→ 1376（resolve）→ config/vllm.py 147、280–450（档位）→ 2470–2625（尺寸）→ compilation/backends.py 576（split_graph）→ 828、1076–1126（VllmBackend、缓存）→ compilation/cuda_graph.py 235（wrapper）→ v1/cudagraph_dispatcher.py 130、164、233 → v1/worker/gpu_model_runner.py 3684、4155、6268、6417 → compilation/breakable_cudagraph.py 247 → v1/worker/gpu/cudagraph_utils.py。设计文档读 cuda_graphs.md 和 torch_compile.md。SGLang 读 model_executor/runner/decode_cuda_graph_runner.py、cuda_graph_config.py、arg_groups/cuda_graph_hook.py。trace_runner.md 里有逐行对照表。
+按顺序依次读 config/compilation.py 37、53（两个枚举）与 1376（resolve），config/vllm.py 147、280–450（档位）与 2470–2625（尺寸），compilation/backends.py 576（split_graph）与 828、1076–1126（VllmBackend、缓存），compilation/cuda_graph.py 235（wrapper），v1/cudagraph_dispatcher.py 130、164、233，v1/worker/gpu_model_runner.py 3684、4155、6268、6417，compilation/breakable_cudagraph.py 247，以及 v1/worker/gpu/cudagraph_utils.py。设计文档读 cuda_graphs.md 和 torch_compile.md。SGLang 读 model_executor/runner/decode_cuda_graph_runner.py、cuda_graph_config.py、arg_groups/cuda_graph_hook.py。trace_runner.md 里有逐行对照表。
 
 > 📌 **核对清单**
 > - 能说清 CUDA graph 省的是什么，为什么 batch 越小收益越大。

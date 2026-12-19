@@ -26,7 +26,7 @@
 
 和前面各章的关系：VLLM-02 讲 gpu_memory_utilization 和 KV 容量，这里是同一本账落到具体的卡上。VLLM-11 讲 TP，第 3 章回答两张卡怎么切。VLLM-12 讲 FP8、AWQ、NVFP4 和 KV 量化，第 2 章看它们在不同架构上各走哪个 kernel。VLLM-13 讲投机解码，第 5 章给 EAGLE3 定草稿数。VLLM-17 讲负载画像和默认参数，第 6 章是它在 24 GB 卡上的后果。VLLM-08 讲混合 KV 管理，第 8 章的块大小就是从那里来的。VLLM-23 是 MoE 大模型的部署，这一篇换成稠密模型，账的算法相同，瓶颈换到了 KV 池上。
 
-# 第 1 章 显存账：权重、KV 和一张卡怎么分
+# 第 1 章 显存账：权重、KV 与单卡显存切分
 
 ## 1.1 四种 checkpoint
 
@@ -318,7 +318,7 @@ SGLang 的默认值比 vLLM 保守，在 Qwen3-32B 这种 KV 吃紧的模型上�
 
 ## 7.3 公开对比数据
 
-| 来源 | 硬件 / 版本 | 口径 | 结果 |
+| 来源 | 硬件与版本 | 口径 | 结果 |
 |-|-|-|-|
 | gpustack[[4]](https://docs.gpustack.ai/2.0/performance-lab/qwen3-32b/h100/) | 1×H100 SXM；vLLM v0.11.0、SGLang v0.5.5.post1、TRT-LLM v1.2.0rc1 | ShareGPT 1000 条，总吞吐 tok/s | BF16：TRT 2659.50、vLLM 2352.82、SGLang 1690.84；SGLang FP8 4005.32；TRT FP8 + chunked 4284.68 |
 | gpustack[[17]](https://docs.gpustack.ai/2.0/performance-lab/qwen3-32b/a100/) | 1×A100 | 同上 | vLLM BF16 1730.98、AWQ 1767.21、FP8 1563.33；SGLang 1398.38；TRT 2054.21；TRT FP8 报 Unsupported SM version |

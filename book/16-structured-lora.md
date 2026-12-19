@@ -20,7 +20,7 @@ LoRA 入口先检查 adapter_config 的基座、revision、rank 和显式 target
 2. **只要填掩码比一步前向短，它就是免费的**。vLLM engine core 先非阻塞发出前向，再在 CPU 上算 bitmask，等前向结束后带着掩码采样。bs64、自适应缓存档：串行 27.8 ms，重叠后 18.0 ms，和不开结构化输出一样。SGLang 的 overlap 调度用 `delay_sample` 做同一件事。
 3. **超过 128 个结构化请求才并行填掩码，开了投机一律串行**。16 个一批丢给 min(cpu/2, 8) 个线程，256 行从 4.61 ms 降到 0.58 ms。投机时每个请求要逐个 draft 推进语法再回滚，状态有先后依赖，只能单线程。
 4. **投机下每个请求要 k+1 行掩码**。语法在第几个 draft 失配，从下一行起就整行放开，等拒绝采样把它拒掉；GPU 侧再把超出可接受 draft 数的行置 -inf。官方测试有 14 种行模式，模拟器全部复现。
-5. **同一 schema 只编一次；每请求一个新 schema 才会把编译线程池打满**。vLLM 只给正则设了 5 s 编译超时，JSON schema 没有超时；SGLang 按轮询次数判失败，一步 20 ms 时要等 200 s。
+5. **同一 schema 只编一次；每请求一个新 schema 才会把编译线程池占满**。vLLM 只给正则设了 5 s 编译超时，JSON schema 没有超时；SGLang 按轮询次数判失败，一步 20 ms 时要等 200 s。
 6. **`backend=auto` 逐请求选后端，但一个引擎只认第一个**。第一条请求带 `multipleOf`，整台实例就锁成 guidance，之后普通 schema 也走 guidance；第一条是普通 schema，后面带 `multipleOf` 的直接报错。生产上应显式指定后端。
 7. **LoRA 显存按 max_loras × max_lora_rank 一次留够，和实际 adapter 的 rank 无关**。Qwen3-8B 上 rank 16 一个槽 83 MiB，8 槽 rank 256 是 10.4 GiB，全部从 KV cache 里扣。TP4 时 fully_sharded 能再省一半。
 8. **一个 kernel 服务一整批不同的 adapter**。Punica 的 SGMV 在 bs64、64 个不同 adapter 时 116 µs，逐个 adapter 循环至少 2.4 ms。AWS 在 vLLM 上去掉 Triton 对 LoRA 下标的值特化、融合 expand 与 add，OTPS 提高 454%，TTFT 降 87%。
@@ -83,7 +83,7 @@ vLLM 在 [\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vll
 
 这张表要读的是最后一行：256 个结构化请求、k=3 时每步 1,024 行、18.55 MiB，按 25 GB/s 有效带宽也要 0.78 ms。投机把这笔账按 k+1 线性放大，第 4 章会看到为什么每个 draft 位置都要一行。
 
-# 第 2 章 重叠：掩码怎么藏进 GPU 前向
+# 第 2 章 重叠：将掩码计算隐藏进 GPU 前向
 
 ![填 mask 比一步前向短就被藏进 GPU 时间：XGrammar 四档优化压的就是这条](assets/16-structured-lora/fig-02.svg)
 
@@ -190,7 +190,7 @@ vLLM 只给正则设了超时：[utils.py](https://github.com/vllm-project/vllm/
 
 ![投机下每请求 k+1 行 mask：语法在哪个 draft 失配，下一行起全放开](assets/16-structured-lora/fig-04.svg)
 
-## 4.1 为什么每个 draft 位置都要一行掩码
+## 4.1 每个 draft 位置各需一行掩码的原因
 
 投机解码一次验证 k 个 draft，目标模型在 k+1 个位置上各给出一组 logit，拒绝采样逐个位置比对[[8]](https://arxiv.org/abs/2211.17192)。结构化输出要在每个位置上都生效，就得知道“接受了前 i 个 draft 之后”语法处在什么状态。vLLM 的 [\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/__init__.py) 231–540 行这样做：对每个请求，先填第 0 行（当前状态），然后逐个 draft 调 `accept_tokens` 推进语法、填下一行。某个 draft 不被语法接受，从下一行起整行放开（全 1），后面不再推进。全部填完调 `rollback` 退回原状态。最终被接受的 token 在采样后再正式 accept 一遍。xgrammar 的 matcher 因此要开 `max_rollback_tokens = num_speculative_tokens`（[backend_xgrammar.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_xgrammar.py) 202 行）。
 
@@ -275,9 +275,9 @@ Qwen3、DeepSeek-R1 这类模型先输出一段思考再给答案。配了 `reas
 
 ![auto 逐请求选后端但引擎只认第一个：首条带 multipleOf 就整台锁成 guidance](assets/16-structured-lora/fig-05.svg)
 
-## 5.1 auto 怎么逐请求选后端
+## 5.1 auto 模式的逐请求后端判定
 
-`--structured-outputs-config.backend` 默认是 `auto`，判定写在 [sampling_params.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/sampling_params.py) 1377–1444 行：Mistral Tekken tokenizer 加 Lark 语法 → guidance。xgrammar 能吃就用 xgrammar。否则 Mistral 非 Tekken 或 schema 里有 patternProperties → outlines。慢 tokenizer 直接报错。其余走 guidance。xgrammar 吃不下的特性列在 [backend_xgrammar.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_xgrammar.py) 362–476 行的 `has_xgrammar_unsupported_json_features`，guidance 的列在 [backend_guidance.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_guidance.py) 93–116 行，只有一条：任意一层出现 patternProperties[[4]](https://github.com/guidance-ai/llguidance)。在此之前还有一道 JSON 嵌套检查，超过 64 层直接拒绝（sampling_params.py 39、217–260 行）。
+`--structured-outputs-config.backend` 默认是 `auto`，判定写在 [sampling_params.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/sampling_params.py) 1377–1444 行：Mistral Tekken tokenizer 加 Lark 语法选 guidance；xgrammar 支持的走 xgrammar；否则 Mistral 非 Tekken 或 schema 里有 patternProperties 时选 outlines；慢 tokenizer 直接报错；其余走 guidance。xgrammar 吃不下的特性列在 [backend_xgrammar.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_xgrammar.py) 362–476 行的 `has_xgrammar_unsupported_json_features`，guidance 的列在 [backend_guidance.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_guidance.py) 93–116 行，只有一条：任意一层出现 patternProperties[[4]](https://github.com/guidance-ai/llguidance)。在此之前还有一道 JSON 嵌套检查，超过 64 层直接拒绝（sampling_params.py 39、217–260 行）。
 
 ```text
 == backend="auto" 每个请求单独判定（sampling_params 1377–1444）
@@ -451,7 +451,7 @@ Loop 按 adapter 分组、每组一次小 GEMM，不同 adapter 越多越慢，b
 
 ## 7.2 vLLM 的实现：shrink 与 expand
 
-vLLM 沿用 Punica 的拆法，但用 Triton 重写成两个 kernel：[lora_shrink_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_shrink_op.py) 算 `x·Aᵀ`（hidden → rank），[lora_expand_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_expand_op.py) 算 `·Bᵀ` 并加回基座输出（rank → hidden）。两者都接收每个 token 的 LoRA 下标，按下标去 `lora_a_stacked` / `lora_b_stacked` 里取对应槽，下标 -1 表示不加 LoRA。qkv、gate_up 这类合并层一次 kernel 处理多个切片。
+vLLM 沿用 Punica 的拆法，但用 Triton 重写成两个 kernel：[lora_shrink_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_shrink_op.py) 算 `x·Aᵀ`（从 hidden 映射到 rank），[lora_expand_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_expand_op.py) 算 `·Bᵀ` 并加回基座输出（从 rank 映射回 hidden）。两者都接收每个 token 的 LoRA 下标，按下标从 `lora_a_stacked` 和 `lora_b_stacked` 里取对应槽，下标 -1 表示不加 LoRA。qkv、gate_up 这类合并层一次 kernel 处理多个切片。
 
 ## 7.3 工业实践：AWS 在 vLLM 上的两处修改
 
@@ -470,7 +470,7 @@ SGLang 的 LoRA 后端可选 `--lora-backend` csgmv（默认）/ triton / torch_
 
 ![默认 max_loras=1 时 32 个 adapter 排队 p99 116 s，调到 8 降到 22.5 s](assets/16-structured-lora/fig-08.svg)
 
-## 8.1 vLLM 怎么占槽
+## 8.1 vLLM 的槽位占用机制
 
 [scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/sched/scheduler.py) 1038–1047 行，每步开头收集 `scheduled_loras`：running 队列里所有 `lora_int_id > 0` 的请求的 adapter，包括这一步因 token 预算没排上的。1091–1102 行处理 waiting：如果请求的 adapter 不在集合里、而集合已经有 `max_loras` 个，就跳过这个请求（1565 行的 skip 分支），它留在 waiting，下一步再看。base 请求不占槽。worker 侧 [model_manager.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/model_manager.py) 1449–1462 行按 LRU 激活：槽满时淘汰最久未用的；没有可淘汰的报 “No free adapter slots.”（1406 行）。调度器保证了后者不会发生。
 
@@ -508,7 +508,7 @@ Zipf 负载下要算的是：热门 adapter 数 + 1 个周转槽，再看显存�
 
 ![前缀缓存的 key 带 (name, path)：原地覆盖 adapter 权重会命中旧 KV](assets/16-structured-lora/fig-09.svg)
 
-## 9.1 为什么必须隔离
+## 9.1 前缀缓存按适配器隔离的必要性
 
 LoRA 改的是 q、k、v 投影，同一段 system prompt 经过不同 adapter 算出来的 KV 不一样。前缀缓存如果只按 token 哈希，adapter A 的请求就可能命中 adapter B 留下的块，输出悄悄变错，不报任何错误[[20]](https://docs.vllm.ai/en/latest/design/prefix_caching/)。所以两家都把 adapter 身份拼进块哈希的 extra key。
 
@@ -606,9 +606,9 @@ LoRA 预检只核对配置声明与文件存在性：基座仓库和 revision �
 
 ## 11.2 源码阅读顺序
 
-结构化输出从请求入口读：[sampling_params.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/sampling_params.py) 的 auto 判定和嵌套检查 → [\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/__init__.py) 的 `StructuredOutputManager`（线程池、`grammar_init`、`grammar_bitmask`、`trim_spec_tokens`）→ [backend_xgrammar.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_xgrammar.py) 看 matcher 的 accept / rollback / fill → [core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 685–693 行的重叠 → [structured_outputs.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/structured_outputs.py) 的 kernel。边读边对 [test_structured_output_manager.py](https://github.com/vllm-project/vllm/blob/0d6f92a/tests/v1/structured_output/test_structured_output_manager.py)，14 个用例就是规格说明。
+结构化输出从请求入口依序读：[sampling_params.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/sampling_params.py) 的 auto 判定和嵌套检查；[\_\_init\_\_.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/__init__.py) 的 `StructuredOutputManager`（线程池、`grammar_init`、`grammar_bitmask`、`trim_spec_tokens`）；[backend_xgrammar.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/structured_output/backend_xgrammar.py) 看 matcher 的 accept / rollback / fill；[core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 685–693 行的重叠；[structured_outputs.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu/structured_outputs.py) 的 kernel。边读边对 [test_structured_output_manager.py](https://github.com/vllm-project/vllm/blob/0d6f92a/tests/v1/structured_output/test_structured_output_manager.py)，14 个用例就是规格说明。
 
-多 LoRA 从配置读：[lora.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/lora.py) → [base_linear.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/layers/base_linear.py) 的预分配 → [model_manager.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/model_manager.py) 的 LRU 激活 → [lora_shrink_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_shrink_op.py) / [lora_expand_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_expand_op.py) → [scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/sched/scheduler.py) 搜 `scheduled_loras` → [kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py) 的 extra key。SGLang 对照读 `lora_manager.py`、`lora_drainer.py`、`lora_registry.py` 三个文件即可。行号都在 so_lora_matrix.md。
+多 LoRA 从配置依序读：[lora.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/lora.py)；[base_linear.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/layers/base_linear.py) 的预分配；[model_manager.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/model_manager.py) 的 LRU 激活；[lora_shrink_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_shrink_op.py) 与 [lora_expand_op.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/lora/ops/triton_ops/lora_expand_op.py)；[scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/sched/scheduler.py) 搜 `scheduled_loras`；[kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py) 的 extra key。SGLang 对照读 `lora_manager.py`、`lora_drainer.py`、`lora_registry.py` 三个文件即可。行号都在 so_lora_matrix.md。
 
 ## 11.3 自己训一个 LoRA adapter
 

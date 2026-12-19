@@ -10,7 +10,7 @@
 
 ## 卸载需要覆盖混合状态
 
-两种主例都含 GDN；卸载对象要说明全注意力 KV、状态快照和索引元数据各自如何保存与恢复。只有 KV 字节传输成功，不能证明命中后可正确续算。
+两种主例都含 GDN；卸载对象要说明全注意力 KV、状态快照和索引元数据各自如何保存与恢复。仅完成 KV 字节传输还不够，还须验证命中后能否正确续算。
 
 serve_offload.sh 保留双模型基线和观测入口；连接器分支在状态恢复链路核验前明确停止，不自动退回 Llama。验收至少覆盖冷加载、驱逐后回迁、失败重试和输出一致性。原 Llama 字节与带宽模拟仍是纯 KV 专项。
 
@@ -65,7 +65,7 @@ vLLM 打开 CPU 卸载只要两个参数：[cache.py](https://github.com/vllm-pr
 
 `cpu_bytes_to_use` 填的是 TP 组内所有 worker 的合计[[2]](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)。同样每卡 192 GiB，TP=1 写 192，TP=4 要写 768。SGLang 的 `--hicache-size` 正好反过来，单位是 GB（1e9 字节），每个 rank 一份[[3]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/memory.py)，192 GiB 要写 206。两边换着压测时，这一处写错会让容量差 4 倍或 7%，结论跟着反过来。
 
-## 1.3 为什么小于 GPU 池就没用
+## 1.3 CPU 层必须大于 GPU 池的原因
 
 vLLM 的卸载是写穿式的：块一算完就异步拷到 CPU，GPU 上那一份照常留在前缀缓存里。于是 CPU 层的内容总是包含 GPU 池里最近的那些块。GPU 池淘汰一个块时，CPU 层要么还留着它（CPU 层比 GPU 池大），要么早就淘汰了（CPU 层比 GPU 池小，而且 LRU 下 CPU 层淘汰得更早）。后一种情况 CPU 层是 GPU 内容的子集，永远命中不了 GPU 没命中的东西。文档的调参建议原话是：单级 CPU 卸载时 `cpu_bytes_to_use` 要大于全部 GPU KV，否则“just mirrors what the GPU already holds and adds no hit rate”[[2]](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)。
 
@@ -95,7 +95,7 @@ SGLang 用 `--hicache-ratio` 把这条规则写死在参数里：比例必须大
   注意力项随前缀长度线性涨，下面按真实前缀长度再算一次。
 ```
 
-比值由模型的 FLOP/KV 比决定。参数越多、KV 越小（GQA 头少、TP 把 KV 切开），重算越贵、搬运越便宜：70B 在 TP=4 下每卡只存 80 KiB，重算/回迁到了 43.6 倍。0.6B 正好相反，参数少，KV 却和大模型同量级（28 层 × 8 头 × 128 维），比值只有 1.1。
+比值由模型的 FLOP/KV 比决定。参数越多、KV 越小（GQA 头少、TP 把 KV 切开），重算越贵、搬运越便宜：70B 在 TP=4 下每卡只存 80 KiB，重算与回迁耗时之比达到 43.6 倍。0.6B 正好相反，参数少，KV 却和大模型同量级（28 层 × 8 头 × 128 维），比值只有 1.1。
 
 ## 2.2 一轮 agentic 请求的 TTFT
 
@@ -172,7 +172,7 @@ vLLM 选了 DMA，前提就是 3.1 节的大块布局。SGLang 的默认是 `--h
 
 ![会话越多越要大 CPU 层：32 个会话 256 GiB 时每轮 prefill 快 6.9 倍](assets/14-kv-offload/fig-04.svg)
 
-## 4.1 模拟怎么做
+## 4.1 模拟方法
 
 tiers 场景把 GPU 池切成 893 个 512 token 的 chunk，CPU 层用同样粒度的 LRU。N 个会话按 1.1 节的统计生成（首轮 12K、每轮 +2,242、30 轮），轮次随机交错。每一轮先查 GPU 前缀缓存，再查 CPU 层，剩下的重算；算完的 chunk 同时写进 GPU 和 CPU（写穿）。每轮 prefill 时间按第 2 章的单价累加：GPU 命中只算新增部分，CPU 命中加回迁时间，未命中加重算时间。
 
@@ -217,7 +217,7 @@ tiers 场景把 GPU 池切成 893 个 512 token 的 chunk，CPU 层用同样粒�
   CPU/GPU < 1 时 CPU 命中几乎为 0：每次请求都把整段前缀同时留在 GPU 和 CPU，小的那层只是大的那层的子集。
 ```
 
-## 4.2 怎么读这张表
+## 4.2 阶跃门槛与退化现象
 
 第一，32 GiB 那一行在所有会话数下都是 0% CPU 命中，就是 1.3 节说的镜像。第二，每个会话数都有一个门槛：16 个会话 128 GiB 一下子从 1.17 倍跳到 5.14 倍，32 个会话的门槛在 256 GiB，64 个会话在 512 GiB。门槛以下，CPU 层装不下全部会话，LRU 每次淘汰的恰好是最久没来的那个会话，而它正是下一个要来的（多轮负载的访问顺序接近循环扫描）。这和教科书里 LRU 在循环访问上命中率为 0 的退化是同一个现象。第三，过了门槛再加容量没有用：16 个会话 128、256、512 GiB 一样，剩下的 6.4% 是每轮新增的 2,242 token，任何缓存都省不了。
 
@@ -252,9 +252,9 @@ tiers 场景把 GPU 池切成 893 个 512 token 的 chunk，CPU 层用同样粒�
   代价是会话的新 chunk 要第二次出现才落 CPU（这一轮之后被 GPU 淘汰就得重算），并且 TieringOffloadingSpec 不接受 ≥2。
 ```
 
-## 5.2 ARC 怎么抗扫描
+## 5.2 ARC 的抗扫描机制
 
-ARC 是 Megiddo 和 Modha 2003 年在 FAST 上提出的自调整替换算法[[8]](https://www.usenix.org/conference/fast-03/arc-self-tuning-low-overhead-replacement-cache)：缓存分成 T1（只访问过一次）和 T2（访问过至少两次），各自配一个只记 key 的 ghost 表 B1、B2。T1 里被淘汰的 key 进 B1，之后如果在 B1 里命中，说明 T1 分得太少，把目标大小 p 调大；B2 命中则反过来。一次性文档永远停在 T1，淘汰时先拿 T1 开刀，T2 里的会话前缀不受影响。
+ARC 是 Megiddo 和 Modha 2003 年在 FAST 上提出的自调整替换算法[[8]](https://www.usenix.org/conference/fast-03/arc-self-tuning-low-overhead-replacement-cache)：缓存分成 T1（只访问过一次）和 T2（访问过至少两次），各自配一个只记 key 的 ghost 表 B1、B2。T1 里被淘汰的 key 进 B1，之后如果在 B1 里命中，说明 T1 分得太少，把目标大小 p 调大；B2 命中则反过来。一次性文档永远停在 T1，淘汰时优先清理 T1，T2 里的会话前缀不受影响。
 
 vLLM 的实现在 [arc.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/kv_offload/cpu/policies/arc.py) 52–190 行，有两处和论文不同。第一，新块进 T1，升 T2 的时机是请求结束（`on_request_finished` 把被复用过的就绪块挪到 T2），第二次访问时并不升。第二，ghost 命中的步长是 `max(1, |B2|/|B1|)`，淘汰时 `|T1| ≥ int(target)` 先淘汰 T1。模拟器按这个语义移植，长文档占一半时 ARC 把 CPU 命中从 10.7% 提到 15.7%。
 
@@ -266,7 +266,7 @@ vLLM 的实现在 [arc.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vll
 
 淘汰策略可以外挂：实现 `CachePolicy` 的 `insert(key, chunk, req_context)`，在 `kv_connector_extra_config` 里写 `eviction_policy` 为类名、`cache_policy_module_path` 为模块路径，不用改 vLLM。`req_context.get_offload_key_position(key)` 能拿到 key 在请求里的位置，可以据此做“越靠前越晚淘汰”的前缀感知策略[[2]](https://docs.vllm.ai/en/latest/features/kv_offloading_usage/)。
 
-# 第 6 章 生命周期：请求怎么等外部 KV
+# 第 6 章 生命周期：请求等待外部 KV 的流程
 
 ![外部命中走异步：请求先停在 WAITING_FOR_REMOTE_KVS，搬完才回到 WAITING](assets/14-kv-offload/fig-06.svg)
 
@@ -326,7 +326,7 @@ step 1 是调度器 1104–1175 行。本地命中 20,008 不是块对齐的，`
 
 ## 7.1 谁说了算
 
-一个实例常常同时要几种外部 KV：PD 分离的 P→D 直传，加一个跨实例的共享池；或者本地 CPU 层加远端池。`MultiConnector` 把多个连接器按列表顺序串起来，规则在 [multi_connector.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py) 451–470 行，就十几行：
+一个实例常常同时要几种外部 KV：PD 分离中 P 到 D 的直传，加一个跨实例的共享池；或者本地 CPU 层加远端池。`MultiConnector` 把多个连接器按列表顺序串起来，规则在 [multi_connector.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py) 451–470 行，就十几行：
 
 ```python
 to_return = (0, False)
@@ -354,7 +354,7 @@ return to_return
 
 `kv_role` 有三种：`kv_producer` 只存不读（PD 的 P 侧），`kv_consumer` 只读不存（D 侧），`kv_both` 都做。本地卸载和共享池都是 kv_both。Mooncake 文档里 PD + 共享池的标准写法是：P 侧 `MultiConnector[MooncakeConnector(kv_producer), MooncakeStoreConnector(kv_both)]`，D 侧两个都是 kv_consumer；想让 decode 产生的新块也进池，给 D 侧的 store 连接器加 `save_decode_cache: true`[[10]](https://docs.vllm.ai/en/latest/features/mooncake_store_connector_usage/)。博客说得更直接：decode 往池里写，但不从池里读，因为每个请求都会同时调度到一个 P 和一个 D，P 从池里取前缀再经 PD 连接器转给 D[[1]](https://vllm.ai/blog/2026-05-06-mooncake-store)。
 
-## 7.3 回迁失败了怎么办
+## 7.3 回迁失败处理策略
 
 ```text
 == 回迁失败：kv_load_failure_policy
@@ -538,7 +538,7 @@ MODEL_PROFILE=dense TP=2 MAX_MODEL_LEN=32768 OUT=results/dense/sgl-base-server-0
 
 ## 10.4 读源码的顺序
 
-config/cache.py 383、389 → config/vllm.py 1168–1196 → config/kv_transfer.py 88 → distributed/kv_transfer/kv_connector/factory.py → v1/base.py 333–631 → v1/core/sched/scheduler.py 1054、1104–1175、1523、3465、3517 → v1/offloading/scheduler.py 229、1258、1327 → multi_connector.py 451 → v1/kv_offload/cpu/manager.py 66、287 → cpu/policies/arc.py 52 → cpu/gpu_worker.py 881 → tiering/spec.py 87、400 → tiering/base.py 145、221 → tiering/factory.py 152 → mooncake/store/scheduler.py 210 → lmcache_mp_connector.py 485、724 → v1/metrics/loggers.py 329、685。SGLang 侧：srt/arg_groups/fields/memory.py 109–176 → srt/managers/cache_controller.py 309、623 → srt/mem_cache/unified_radix_cache.py 570、588、2320 → hybrid_cache/hybrid_cache_controller.py 404 → unified_cache/storage_attachment.py 290。每一行的用途见 offload_matrix.md。
+依序阅读：config/cache.py 383、389；config/vllm.py 1168–1196；config/kv_transfer.py 88；distributed/kv_transfer/kv_connector/factory.py；v1/base.py 333–631；v1/core/sched/scheduler.py 1054、1104–1175、1523、3465、3517；v1/offloading/scheduler.py 229、1258、1327；multi_connector.py 451；v1/kv_offload/cpu/manager.py 66、287；cpu/policies/arc.py 52；cpu/gpu_worker.py 881；tiering/spec.py 87、400；tiering/base.py 145、221；tiering/factory.py 152；mooncake/store/scheduler.py 210；lmcache_mp_connector.py 485、724；v1/metrics/loggers.py 329、685。SGLang 侧依序阅读：srt/arg_groups/fields/memory.py 109–176；srt/managers/cache_controller.py 309、623；srt/mem_cache/unified_radix_cache.py 570、588、2320；hybrid_cache/hybrid_cache_controller.py 404；unified_cache/storage_attachment.py 290。每一行的用途见 offload_matrix.md。
 
 > 📌 **核对清单**
 > - 能算出给定模型和显存下 GPU 池装多少 token、多少个 agentic 会话，知道 CPU 层为什么必须大于 GPU 池。
@@ -554,9 +554,9 @@ config/cache.py 383、389 → config/vllm.py 1168–1196 → config/kv_transfer.
 > - 能为单机、多机、PD 分离、跨引擎共享这四种场景选连接器。
 > - 能读懂 External prefix cache hit rate 和 `vllm:kv_offload_*` 指标，知道 SGLang 预取超时的代码默认值和文档不同。
 
-第 9 章已经碰到了 PD 分离：prefill 实例从共享池取前缀，再把整段 KV 交给 decode 实例。这条 P→D 的传输是另一类连接器，带宽要求、触发时机和失败处理都和卸载不同。下一篇 VLLM-15 讲 PD 分离：为什么要把 prefill 和 decode 拆开，NIXL 怎么在两台机器的 GPU 之间直接搬 KV，push 和 pull 两种模式各自省了什么，以及路由层怎么按 P/D 的负载分配请求。
+第 9 章已经碰到了 PD 分离：prefill 实例从共享池取前缀，再把整段 KV 交给 decode 实例。这条从 P 到 D 的传输是另一类连接器，带宽要求、触发时机和失败处理都和卸载不同。下一篇 VLLM-15 讲 PD 分离：为什么要把 prefill 和 decode 拆开，NIXL 怎么在两台机器的 GPU 之间直接搬 KV，push 和 pull 两种模式各自省了什么，以及路由层怎么按 P/D 的负载分配请求。
 
-> 💡 **2026-12 架构前沿对照（MFlashKV + MSA2）**：上述 OffloadingConnector、LMCache 与 HiCache 仍经主机 CPU 线程或存储客户端做分层调度。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）走了一条加速器直驱裸块路径：Linux 内核模块 `mflashkv_target.ko` 接管 NVMe 控制器导出 I/O 队列，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）或昇腾 AIV（UDMA）直接通过 `submit_batches` / `finish_batches` 读写 4 KiB 块，无常驻轮询核与逐 I/O CPU 介入；配合 MSA2 128:1 共享 KV（每 token 17.0 KiB、16-token 块恰好 4 KiB 零读放大）与 2 层前瞻窗口，在保持全 HBM 同等 TPOT 的同时每 GB KV 存储成本降约 99.4%[[21]](https://arxiv.org/abs/2612.11484)[[22]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，vLLM 上游尚未合入 MiniMax-M4 / MFlashKV 连接器实现。
+> 💡 **2026-12 架构前沿对照（MFlashKV + MSA2）**：上述 OffloadingConnector、LMCache 与 HiCache 仍经主机 CPU 线程或存储客户端做分层调度。2026 年 12 月随 MiniMax-M4 开源的 **MFlashKV**（MIT）走了一条加速器直驱裸块路径：Linux 内核模块 `mflashkv_target.ko` 接管 NVMe 控制器导出 I/O 队列，CUDA warp（本地 NVMe 或 RoCEv2 DOCA GPUNetIO + Hopper TMA）或昇腾 AIV（UDMA）直接通过 `submit_batches` 与 `finish_batches` 读写 4 KiB 块，无常驻轮询核与逐 I/O CPU 介入；配合 MSA2 128:1 共享 KV（每 token 17.0 KiB、16-token 块恰好 4 KiB 零读放大）与 2 层前瞻窗口，在保持全 HBM 同等 TPOT 的同时每 GB KV 存储成本降约 99.4%[[21]](https://arxiv.org/abs/2612.11484)[[22]](https://github.com/MiniMax-AI/MFlashKV)。截至 2026-12-12，vLLM 上游尚未合入 MiniMax-M4 / MFlashKV 连接器实现。
 
 # 参考文献
 

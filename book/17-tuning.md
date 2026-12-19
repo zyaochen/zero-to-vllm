@@ -16,15 +16,15 @@ sweep.sh 通过 MODEL_PROFILE 选择模型，服务端固定 revision，结果�
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **默认值按卡、按入口分档，A100 是特例。**`get_batch_defaults` 先看 torch 报告的显存，再看卡名和入口：H100 上 `LLM` 类拿 16384 / 1024，API server 拿 8192 / 1024；A100 80G 虽然显存够 70 GiB，卡名含 a100 就落到 2048 / 256，因为 PR #17885 实测大预算在 A100 上反而掉吞吐。SGLang 只按 nvidia-smi 显存分档，A100 与 H100 同档。
+1. **默认值按卡、按入口分档，A100 是特例**。`get_batch_defaults` 先看 torch 报告的显存，再看卡名和入口：H100 上 `LLM` 类拿 16384 / 1024，API server 拿 8192 / 1024；A100 80G 虽然显存够 70 GiB，卡名含 a100 就落到 2048 / 256，因为 PR #17885 实测大预算在 A100 上反而掉吞吐。SGLang 只按 nvidia-smi 显存分档，A100 与 H100 同档。
 2. **你传的数还会被改写**。后处理四步：throughput 模式只把没设的项翻倍，关掉 chunked prefill 时预算抬到 max_model_len，预算不超过 seqs × max_model_len，seqs 不超过预算。只设 `--max-num-seqs 64` 时预算仍是 8192，但图上限跟着缩到 128。
 3. **显存比例是最没油水的旋钮**。H100 + Qwen3-8B，util 每加 0.01 只多 0.79 GiB、约 5,760 个 KV token；从默认 0.92 拧到 0.97 只多 7%，却把留给 PyTorch 之外进程和碎片的余量从 6.3 GiB 压到 2.4 GiB。KV 不够时先考虑 FP8 KV、TP 或缩短 max_model_len。
 4. **max_num_seqs 1024 而图只捕获到 512**。非 Blackwell 卡的捕获上限是 min(2 × max_num_seqs, 512)，H100 默认 51 个尺寸，batch 超过 512 就走 eager。B200 上限 1024、83 个尺寸。SGLang H100 默认 decode 图只到 256。
 5. **预算是 ITL 和 TTFT 的跷跷板**。10 req/s、SLO 为 TTFT 2 s 且 TPOT 30 ms 时，预算从 8192 降到 512，ITL p99 从 265.8 ms 降到 26.3 ms，TTFT p50 从 119 ms 涨到 606 ms，goodput 从 8.31 升到 9.05 req/s。负载轻到 6 req/s 时，六档预算都接近 100% 达标，调预算没有意义。
 6. **并发上限最终是 KV**。2000 条请求同时到达，KV 只够装约 173 条；max_num_seqs 从 32 到 256，吞吐从 2,298 涨到 3,572 tok/s，再往上不涨。想压 decode batch 又不想缩小图，用 `max_num_active_seqs`。
-7. **过载时快速失败比排队强。**`max_num_queued_tokens` 按“目标 TTFT × prefill 吞吐”设上限，超限返回 503。20 req/s 时拒掉约 10% 的请求，TTFT p99 从 27.2 s 降到 2.1 s。上限按 0.6 倍起步，因为排进来的请求还要和 decode 抢步。
+7. **过载时快速失败比排队强**。`max_num_queued_tokens` 按“目标 TTFT × prefill 吞吐”设上限，超限返回 503。20 req/s 时拒掉约 10% 的请求，TTFT p99 从 27.2 s 降到 2.1 s。上限按 0.6 倍起步，因为排进来的请求还要和 decode 抢步。
 8. **-O 档位拿启动时间换稳态性能**。默认 O2 编译并捕获 FULL_AND_PIECEWISE 图，打开 allreduce_rms、rope_kvcache 等融合；O0 什么都不编译，启动最快。启动敏感的场景先把 `VLLM_CACHE_ROOT` 打进镜像，再考虑降档。
-9. **顺序是显存 → 预算 → 并发 → 网格 → 准入 → 启动**。前一步圈定后一步的范围。每次只改一个变量，或者用 `vllm bench sweep serve` 跑笛卡尔积；每条改动记录负载、指标和结论。
+9. **调参按显存、预算、并发、网格、准入、启动的顺序推进**。前一步圈定后一步的范围。每次只改一个变量，或者用 `vllm bench sweep serve` 跑笛卡尔积；每条改动记录负载、指标和结论。
 10. **两家旋钮能对上，口径不同**。vLLM 的预算管整步 token（prefill + decode），SGLang 的 `chunked_prefill_size` 只管 prefill 段，decode 另跑一批；vLLM 的 util 是整卡比例，SGLang 的 `mem_fraction_static` 是权重 + KV 的静态比例。照抄数值会出错。
 
 # 第 1 章 默认值：引擎替你选了什么
@@ -48,7 +48,7 @@ rtx4090     2048/256       8192/256        4096/512            512     51 |     
 
 A100 的特例在 2976 行，注释指向 PR #17885。这个 PR 的标题就是 “Use small max_num_batched_tokens for A100”[[1]](https://github.com/vllm-project/vllm/pull/17885)：在 A100 上，大预算让 prefill 和 decode 挤进同一步，单步变长，吞吐不升反降。所以 A100 80G 虽然显存够 70 GiB，也落到 2048 / 256。L40S 和 4090 显存不够 70 GiB，落到同一档。
 
-## 1.2 SGLang 怎么分档
+## 1.2 SGLang 的显存分档逻辑
 
 SGLang 在 `srt/arg_groups/memory_hook.py` 90–171 行按 nvidia-smi 报告的显存（MiB）分档，同时决定 `chunked_prefill_size`、decode 图的 `max_bs` 和 `mem_fraction_static`[[2]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/memory_hook.py)。它不看卡名，A100 80G 和 H100 同档：8192 / 256。<90G 与 <160G 两档的数值一样，所以 H200 也是 8192 / 256，只有 B200 这种更大的卡才到 16384 / 512。表里 SGLang 的 mem_frac 由第 3 章的 reserved 公式算出，H100 是 0.830，与 ch02 一致。
 
@@ -56,7 +56,7 @@ SGLang 在 `srt/arg_groups/memory_hook.py` 90–171 行按 nvidia-smi 报告的�
 
 | 来源 | 预算（tokens） | seqs | 条件 |
 |-|-|-|-|
-| `DEFAULT_MAX_NUM_BATCHED_TOKENS` | 2048 | 128 | config/scheduler.py 兜底值，测试用 |
+| `DEFAULT_MAX_NUM_BATCHED_TOKENS` | 2048 | 128 | config/scheduler.py 默认回退值，测试用 |
 | get_batch_defaults，大卡 | 16384 | 1024 | ≥160 GiB，两种入口相同 |
 | get_batch_defaults，80G 非 A100 | LLM 16384 / API 8192 | 1024 | ≥70 GiB 且卡名不含 a100、非 GB10 |
 | get_batch_defaults，其余 | LLM 8192 / API 2048 | 256 | A100、L40S、4090 等 |
@@ -69,7 +69,7 @@ SGLang 在 `srt/arg_groups/memory_hook.py` 90–171 行按 nvidia-smi 报告的�
 
 默认值选完，[arg_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/engine/arg_utils.py) 3157 行开始四步后处理，顺序固定：
 
-1. **throughput 模式翻倍。**`--performance-mode throughput` 只把用户没设的那一项乘 2。H100 API 默认 8192 / 1024 变成 16384 / 2048；如果你显式传了 `--max-num-seqs 512`，seqs 保持 512，只有预算翻倍。
+1. **throughput 模式翻倍**。`--performance-mode throughput` 只把用户没设的那一项乘 2。H100 API 默认 8192 / 1024 变成 16384 / 2048；如果你显式传了 `--max-num-seqs 512`，seqs 保持 512，只有预算翻倍。
 2. **关 chunked prefill 时抬预算**。不切 prefill 就必须一步吃下整条 prompt，预算取 max(max_model_len, 预算)。Qwen3-8B 的 max_model_len 40960，预算直接变成 40960。
 3. **预算不超过 seqs × max_model_len**。上下文很短、seqs 又小的部署里，预算再大也凑不满。
 4. **seqs 不超过预算**。每条请求一步至少一个 token，seqs 大于预算没有意义。
@@ -150,7 +150,7 @@ SGLang 的 `mem_fraction_static` 定义不同：它是权重 + KV 池占整卡�
 
 ![max_num_seqs 1024 而图只捕获到 512：H100 上一半 batch 尺寸走 eager](assets/17-tuning/fig-04.svg)
 
-## 4.1 默认网格怎么生成
+## 4.1 默认网格生成规则
 
 CUDA graph 只能重放捕获时的形状，vLLM 预先捕获一组 token 数，运行时把 batch padding 到最近的那个尺寸[[7]](https://docs.vllm.ai/en/latest/design/cuda_graphs/)。网格在 [vllm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py) 2475–2620 行的 `_set_cudagraph_sizes` 里生成。上限先取 min(max_num_seqs × decode_query_len × 2, 512)，Blackwell（compute capability 10.x）上 512 换成 1024，再和 `max_num_batched_tokens` 取小。尺寸是 1、2、4，然后步长 8 到 248，256 起步长 16 到上限；预算比上限小时把预算本身补进网格。interactivity 模式把开头的 1、2、4 换成 1 到 32 逐个。显式给了 `-cc.cudagraph_capture_sizes` 就只用你给的列表。
 
@@ -288,7 +288,7 @@ SGLang 对应的是 `--max-running-requests`，默认不设，由 KV 池大小�
 
 ![过载时拒掉约 10% 的请求，TTFT p99 从 27.2 s 降到 2.1 s](assets/17-tuning/fig-07.svg)
 
-## 7.1 为什么要一个阀门
+## 7.1 准入阀门的作用
 
 vLLM 的等待队列默认没有上限。到达率超过服务能力后，排队时间线性增长，TTFT 跟着涨，最后每个请求都超时，有效吞吐反而下降。负载均衡器看不到这一点，因为实例一直在返回 200。[scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/scheduler.py) 92 和 105 行提供了两个阀门：`max_num_queued_reqs` 限制在飞的请求条数，`max_num_queued_tokens` 限制处于 prefill 阶段的 prompt token 总数。超限时 API server 直接返回 HTTP 503，客户端或网关可以换一个实例重试。两个限制都在 API server 进程里统计，跨它路由到的所有 DP rank 计数（[async_llm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py) 340–383 行），每次拒绝都在 `vllm:admission_rejections` 上按 reason 计一次（[loggers.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/loggers.py) 47 行）。
 
@@ -356,9 +356,9 @@ SGLang 默认不开 torch.compile，CUDA graph 默认开。`--enable-torch-compi
 
 ![按显存 → 预算 → 并发 → 网格 → 准入 → 启动的顺序调，前一步圈定后一步](assets/17-tuning/fig-09.svg)
 
-## 9.1 为什么是这个顺序
+## 9.1 调参顺序的依赖关系
 
-六个旋钮不是独立的。显存决定 KV 能装多少 token，这限定了 max_num_seqs 有意义的范围。预算决定一步最长多久，这决定了 ITL 和 TTFT 的平衡点，而它的最优值又依赖于并发有多高。max_num_seqs 决定图上限。准入阀门要用前几步定下来之后实测的 prefill 吞吐来设。编译档位只影响启动和常数项，放到最后。所以按显存 → 预算 → 并发 → 网格 → 准入 → 启动的顺序调，每一步都在前一步圈定的范围里找。
+六个旋钮不是独立的。显存决定 KV 能装多少 token，这限定了 max_num_seqs 有意义的范围。预算决定一步最长多久，这决定了 ITL 和 TTFT 的平衡点，而它的最优值又依赖于并发有多高。max_num_seqs 决定图上限。准入阀门要用前几步定下来之后实测的 prefill 吞吐来设。编译档位只影响启动和常数项，放到最后。因此按显存、预算、并发、网格、准入、启动的顺序依次调整，每一步都在前一步圈定的范围里找。
 
 1. **显存**：从默认 0.92 起，看启动日志的 KV token 数是否够 max_num_seqs × 平均序列长度。不够先考虑 FP8 KV、TP 或缩短 max_model_len，最后才调 util。
 2. **预算**：在 SLO 开始被突破的到达率附近，用 `--goodput` 比较 1024 / 2048 / 4096 / 8192 / 16384。ITL 敏感往小走，离线吞吐往大走。
@@ -438,7 +438,7 @@ OUT=results/dense/workload-01 bash sweep.sh plot workload
 
 ## 11.2 源码阅读顺序
 
-[arg_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/engine/arg_utils.py) 2946–3233 行（默认值和后处理）→ [scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/scheduler.py)（seqs、active、阀门、长 prefill 阈值）→ [cache.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/cache.py)（util、kv_cache_memory_bytes、block_size）→ [gpu_worker.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py) 648–817 行（KV 怎么算出来）→ [vllm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py) 147–360 与 2416–2620 行（编译档位和捕获网格）→ [async_llm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py) 准入。SGLang 对照读 `arg_groups/memory_hook.py`、`arg_groups/cuda_graph_hook.py`、`arg_groups/fields/schedule.py` 三个文件。行号都在 tuning_matrix.md。
+依序阅读：[arg_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/engine/arg_utils.py) 2946–3233 行（默认值和后处理）；[scheduler.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/scheduler.py)（seqs、active、阀门、长 prefill 阈值）；[cache.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/cache.py)（util、kv_cache_memory_bytes、block_size）；[gpu_worker.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/worker/gpu_worker.py) 648–817 行（KV 怎么算出来）；[vllm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/config/vllm.py) 147–360 与 2416–2620 行（编译档位和捕获网格）；[async_llm.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/async_llm.py) 准入。SGLang 对照读 `arg_groups/memory_hook.py`、`arg_groups/cuda_graph_hook.py`、`arg_groups/fields/schedule.py` 三个文件。行号都在 tuning_matrix.md。
 
 > 📌 **核对清单**
 > - 能说出自己的卡在 vLLM API server 和 LLM 类下的默认预算与 seqs，以及 A100 为什么是例外。

@@ -10,7 +10,7 @@
 
 ## 双模型压测先固定实验条件
 
-同一组随机输入输出长度分别运行 dense 和 moe，实际分词长度仍须从结果核对。bench.sh 的逐点压测按模型、批次、标签保存结果与所选 revision，拒绝复用已有结果或中间记录。同名标签的锁目录记录已尝试实验，失败后也不删除，重跑须更换 OUT。压测命令非零退出、详细 JSON 缺失或指标抓取失败都判为失败，已有 JSON 不能抵消命令错误。客户端记录不能证明服务端实际加载了该 revision，须另存启动日志。缓存重置端点不可用时会明确告警；这些结果不能与已清缓存的轮次直接比较。
+同一组随机输入输出长度分别运行 dense 和 moe，实际分词长度仍须从结果核对。bench.sh 的逐点压测按模型、批次、标签保存结果与所选 revision，拒绝复用已有结果或中间记录。同名标签的锁目录记录已尝试实验，失败后也不删除，重跑须更换 OUT。压测命令非零退出、详细 JSON 缺失或指标抓取失败都判为失败，已有 JSON 不能抵消命令错误。客户端记录无法核实服务端实际加载的 revision，须另存启动日志。缓存重置端点不可用时会明确告警；这些结果不能与已清缓存的轮次直接比较。
 
 至少同时报告 TTFT、TPOT、请求内 p99 ITL、吞吐、goodput、失败数和峰值显存。先比较相同精度、TP、缓存与 MTP 关闭的基线，再单独测优化收益。两个模型的层数和宽度不同，差值不能只归因于 MoE。SSE 片段间隔也不能直接当 token ITL。
 
@@ -22,7 +22,7 @@ MODEL_PROFILE=dense bash bench.sh smoke
 MODEL_PROFILE=moe bash bench.sh smoke
 ```
 
-1. **TTFT 有三个起点。**`vllm bench serve` 从客户端发出 HTTP 请求开始计时，Prometheus 的 `vllm:time_to_first_token_seconds` 从前端收到请求开始计时，`--enable-per-request-metrics` 返回的 `time_to_first_token_ms` 从请求被调度开始计时。三者之间差的是网络、tokenize 和排队，排队时间可以从几毫秒涨到几十秒[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)[[2]](https://docs.vllm.ai/en/latest/features/per_request_metrics/)。
+1. **TTFT 有三个起点**。`vllm bench serve` 从客户端发出 HTTP 请求开始计时，Prometheus 的 `vllm:time_to_first_token_seconds` 从前端收到请求开始计时，`--enable-per-request-metrics` 返回的 `time_to_first_token_ms` 从请求被调度开始计时。三者之间差的是网络、tokenize 和排队，排队时间可以从几毫秒涨到几十秒[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)[[2]](https://docs.vllm.ai/en/latest/features/per_request_metrics/)。
 2. **TPOT 是先按请求平均、再取分位；ITL 是把所有间隔混在一起取分位**。一条请求连续卡顿五次、每次 248 ms，它的 TPOT 只有 18.5 ms，全体 p99 TPOT 20.5 ms，用户却实实在在等了 1.24 秒。投机解码时情况反过来：一个 chunk 里有多个 token 但只记一个 ITL，这时 ITL 偏高，TPOT 才是准的[[1]](https://docs.vllm.ai/en/latest/benchmarking/cli/)。
 3. **开环压测看服务端的极限，闭环压测看给定并发下的体验**。开环（`--request-rate`）超过天花板后 TTFT 会无限增长；闭环（`--max-concurrency`）的排队发生在客户端的 Semaphore 里，不计入 TTFT。闭环报告“TTFT 只有 200 ms”时，要同时看客户端排队时间。
 4. **goodput 往往在某个点断崖式下跌，不会缓慢下降**。模拟器里 c=64 时 goodput 是 18.48 req/s，c=128 时只剩 2.50：TPOT 均值越过 40 ms 的那一刻，几乎所有请求同时不达标。所以只报吞吐、不报 goodput 的压测，选出来的工作点往往在悬崖边上[[3]](https://arxiv.org/abs/2401.09670)[[4]](https://arxiv.org/abs/2410.14257)。
@@ -37,7 +37,7 @@ VLLM-01 用一条 curl 验证了服务能用，VLLM-02 算出了每步 decode �
 
 ![同一条请求，客户端、服务端、逐请求 metrics 各量各的 TTFT，起点都不一样](assets/03-bench/fig-01.svg)
 
-## 1.1 客户端：vllm bench serve 怎么计时
+## 1.1 客户端：vllm bench serve 的计时方式
 
 所有后端的请求函数都在 [endpoint_request_func.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/benchmarks/lib/endpoint_request_func.py)，逻辑相同：发请求前记 `st = time.perf_counter()`，SSE 流每来一个非空 chunk 记一次时间戳。第一个 chunk 到达时 `ttft = timestamp − st`，之后每个 chunk 往 `itl` 列表里追加 `timestamp − most_recent_timestamp`，最后 `latency = most_recent_timestamp − st`。注意计时按“chunk”算：服务端一次推多个 token，客户端只记一个间隔。
 
@@ -83,9 +83,9 @@ vllm bench serve 用 openai、vllm、openai-chat 三个后端时，会把这两�
 
 # 第 2 章：开环、闭环与突发度
 
-压测工具发请求的方式有两种。开环（open loop）按预先生成的到达时间表发，不管服务端处理完没有；闭环（closed loop）维持固定数量的在途请求，完成一条再补一条。vllm bench serve 两种都支持：`--request-rate` 控制到达速率，`--max-concurrency` 是一个 asyncio Semaphore，两个参数可以同时设置。
+压测工具发请求的方式有两种。开环模式（open loop）按预先生成的到达时间表发，不管服务端处理完没有；闭环模式（closed loop）维持固定数量的在途请求，完成一条再补一条。vllm bench serve 两种都支持：`--request-rate` 控制到达速率，`--max-concurrency` 是一个 asyncio Semaphore，两个参数可以同时设置。
 
-## 2.1 到达时间怎么生成
+## 2.1 到达时间的生成方式
 
 `get_request` 用 gamma 分布生成请求间隔：shape = burstiness，scale = 1 / (rate × burstiness)，均值恰好是 1/rate。burstiness = 1 时是泊松过程；小于 1 时请求更扎堆，大于 1 时更均匀。生成完以后，代码会把所有间隔按比例缩放，使总时长精确等于 n / rate，所以同一 seed 下改 burstiness 不会改变平均速率（[serve.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/benchmarks/serve.py)）。`--request-rate inf` 时所有请求在 0 时刻同时到达。
 
@@ -107,7 +107,7 @@ delay_ts.append(np.random.gamma(shape=burstiness, scale=theta))
 
 开环的意义在于它能暴露过载行为：吞吐碰顶后，多出来的请求全部变成排队时间。生产环境的流量本身就是开环的，用户不会因为服务慢了就少发请求。所以“服务能扛多少 QPS”这个问题要用开环来回答，看吞吐曲线拐点左侧、SLO 还能满足的那个 rate。
 
-## 2.3 闭环：排队藏进了客户端
+## 2.3 闭环压测：排队藏进了客户端
 
 闭环扫描 `--request-rate inf --max-concurrency c`。客户端同时最多有 c 条请求在途，其余的在 Semaphore 上等。关键在 [serve.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/benchmarks/serve.py) 的这一段：
 
@@ -118,13 +118,13 @@ async with semaphore:
 output.client_queue_time = output.start_time - request_arrival_time
 ```
 
-`start_time` 是拿到 Semaphore 之后才记的，所以客户端排队时间单独存在 `client_queue_time` 里，**不进 TTFT、不进 E2EL**。c=1 时，最后一条请求在客户端等了几百秒（模拟器里客户端排队均值 484 秒），报告上的 TTFT 却稳定在 32 ms。闭环的 TTFT 只衡量“已经被服务的请求”的体验，还在门外、“想被服务的请求”根本进不了统计。
+`start_time` 是拿到 Semaphore 之后才记的，所以客户端排队时间单独存在 `client_queue_time` 里，**不进 TTFT、不进 E2EL**。c=1 时，最后一条请求在客户端等了几百秒（模拟器里客户端排队均值 484 秒），报告上的 TTFT 却稳定在 32 ms。闭环压测的 TTFT 只衡量“已经被服务的请求”的体验，还在门外、“想被服务的请求”根本进不了统计。
 
 ![闭环压测：TTFT 不会爆炸，排队被藏进了客户端；goodput 在 c=64 和 c=128 之间断崖](assets/03-bench/fig-04.svg)
 
 闭环曲线的形状和开环不同：TTFT 不会爆炸，因为服务端看到的在途请求数被 c 限制住了。吞吐随 c 单调上升，直到 KV 或 max_num_seqs 成为瓶颈。TPOT 随 batch 变大而上升。模拟器里 c=64 时输出吞吐 2,447 tok/s，mTPOT 23.9 ms。c=128 时吞吐 2,859，mTPOT 40.8 ms，越过了 40 ms 的 SLO。c=256 吞吐 3,141，TPOT 71.3 ms。c=512 时并发已经超过 KV 能容纳的条数，开始抢占，吞吐回落。
 
-> 💡 **闭环结果不要换算成 QPS 承诺**：c=64 时 19.11 req/s，不代表线上 19 QPS 的开环流量下 TTFT 也是 200 ms 级。泊松到达在短时间内会超过平均值，没有客户端闸门兜底，排队全部落在服务端。要给 QPS 承诺，用开环在目标 rate 下复测一次。
+> 💡 **闭环结果不要换算成 QPS 承诺**：c=64 时 19.11 req/s，换到线上 19 QPS 的开环流量下，TTFT 未必停在 200 ms 级。泊松到达在短时间内会超过平均值，缺少客户端限流闸门时，排队全部落在服务端。要给 QPS 承诺，用开环在目标 rate 下复测一次。
 
 ## 2.4 突发度：吞吐不变，尾延迟变了
 
@@ -162,13 +162,13 @@ SGLang 的 `sglang/benchmark/goodput.py`[[7]](https://github.com/sgl-project/sgl
 
 DistServe 的 per-GPU goodput 需要扫 rate：找出达成率不低于目标（比如 90%）的最大 rate，再除以 GPU 数。模拟器里 rate 22 的达成率 99.9%，rate 23 跌到 68.7%，按 90% 的目标取 22 req/s。“Revisiting SLO and Goodput Metrics” 一文指出，这种二值判定会让“差一点达标”和“完全不可用”的请求被同等对待，建议同时报告延迟分布[[4]](https://arxiv.org/abs/2410.14257)。实际操作中，goodput 和 p99 一起报就够了。
 
-## 3.3 为什么是断崖
+## 3.3 断崖下跌的成因
 
 回到闭环表：c=64 时 goodput 18.48 req/s（1000 条中 967 条 good，耗时 52.3 秒），c=128 时 goodput 只剩 2.50。原因在于 TPOT 是 batch 级的属性：同一步里所有 decode 请求共享同一个 step 耗时，batch 变大，所有人的 TPOT 一起变大。当 mTPOT 越过 SLO 时，几乎所有请求同时出局。TTFT 则不同，它和请求到达的时机有关，退化是渐进的。
 
 所以选工作点时要在悬崖左侧留余量。工程上的做法是：先扫出 goodput 最高的 c，再往回退一档，用开环在对应 rate 下复测 p99。Sarathi-Serve 的 chunked prefill 正是为了把 TPOT 稳定下来，让这个悬崖不那么陡[[8]](https://arxiv.org/abs/2403.02310)，VLLM-06 会展开讲。
 
-# 第 4 章 服务端怎么看：五个时间戳与 Prometheus
+# 第 4 章 服务端观测：五个时间戳与 Prometheus
 
 客户端的数字告诉你“慢”，服务端的数字告诉你“为什么慢”。vLLM 的请求级延迟全部来自五个时间戳：前端的 `arrival_time`，以及 EngineCore 记录的 `queued_ts`、`scheduled_ts`、`first_token_ts`、`last_token_ts`。前者是墙钟时间，后四个是 EngineCore 进程里的单调时钟，所以 TTFT 和 E2E 从 arrival 算，其余几段只在 EngineCore 内部做差（[stats.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/metrics/stats.py)）[[9]](https://docs.vllm.ai/en/latest/design/metrics/)。
 
@@ -305,7 +305,7 @@ python3 sim_goodput.py --steady 0              # 全程吞吐 vs SGLang 稳态�
 python3 sim_goodput.py --isl 1024 --osl 512    # 换负载
 ```
 
-模拟器每步的耗时是 max(读字节 / 带宽, FLOP / 算力) + 1.2 ms 固定开销，按 VLLM-02 的账本计算 KV 容量，按 8192 token 预算做 chunked prefill，KV 不够时抢占最后加入的请求。它没有 CUDA Graph 档位、没有 attention 的二次项、没有采样开销，所以绝对值会偏乐观，拐点的具体位置也要用真机复测；它能可靠展示的是曲线的形状：开环的拐点、闭环的断崖、突发度对尾延迟的放大。输出节选：
+模拟器每步的耗时按读字节数除以带宽与 FLOP 除以算力两者取大，再加上 1.2 ms 固定开销，按 VLLM-02 的账本计算 KV 容量，按 8192 token 预算做 chunked prefill，KV 不够时抢占最后加入的请求。它没有 CUDA Graph 档位、没有 attention 的二次项、没有采样开销，所以绝对值会偏乐观，拐点的具体位置也要用真机复测；它能可靠展示的是曲线的形状：开环的拐点、闭环的断崖、突发度对尾延迟的放大。输出节选：
 
 ```text
 [闭环] --request-rate inf + --max-concurrency 扫描

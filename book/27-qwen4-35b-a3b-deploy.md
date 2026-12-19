@@ -4,7 +4,7 @@
 >
 > **阅读地图**：导读先摆出 6 条可验证结论；第 1 章把 Qwen4-35B-A3B 与 Qwen3.8-27B / Qwen3.5-35B-A3B 逐字段对照，拆出 QSA、Hyper-Connections、PLE 三个新增部件；第 2 章按 HF safetensors header 逐张量拆解 BF16 / FP8 / NVFP4 三套 checkpoint；第 3 章算清 30 层 GDN 加第 1 层 PLE `short_conv` 在 `none` 与 `align` 模式下的固定状态账；第 4 章读 `nvidia/qsa.py` 与 `common/qsa_indexer.py` 源码，推导 144 B/head 的 NVFP4 KV、双层 Indexer 缓存与 `QSARawKeyCache` 环形尾缓冲；第 5 章读 `nvidia/ngram_embedding.py`，讲清异步预取、UVA 零拷贝、DP 共享与磁盘卸载四级后端；第 6 章把 12 种卡型配置排在一起，逐项拆解 H100 / PRO 6000 / H200 / B200 / B300 与消费卡 5090 / L40S 的真边界；第 7 章走完上游全平台 recipe（Hopper/Blackwell、DGX Spark GB10、AMD MI350X/MI355X `--monokernel`、昇腾与真武）并横评三套推理引擎；第 8 章拆 `nvidia/mtp.py` 的零拷贝多流直喂、`index_share_for_mtp_iteration` 与 `/metrics` 接受率实算；第 9 章算 6 种卡型的单流 decode 带宽理论墙，并写清原生 `tiktoken` 分词器、多模态、思考四档与两套采样参数的坑；第 10 章给离线规划器、启动日志逐行核对、压测、6 类高频故障排障与 10 条上线前核对清单。
 >
-> **配套代码**：[27-qwen4-35b-a3b-deploy](../27-qwen4-35b-a3b-deploy)（`deploy_planner.py` 十场景规划器、`commands.py` 命令生成器、`bench_checks.py` 冒烟与 `/metrics` 校验、`serve.sh` / `bench.sh`、17 个单测与 `results/sim.txt`） · [Colab Notebook](../colab/27-qwen4-35b-a3b-deploy.ipynb)
+> **配套代码**：[27-qwen4-35b-a3b-deploy](../27-qwen4-35b-a3b-deploy)（`deploy_planner.py` 十场景规划器、`commands.py` 命令生成器、`bench_checks.py` 冒烟与 `/metrics` 校验、`serve.sh` / `bench.sh`、17 个单测与 `results/sim.txt`）；[Colab Notebook](../colab/27-qwen4-35b-a3b-deploy.ipynb)
 
 # 导读：先给结论
 
@@ -50,7 +50,7 @@ Qwen4-35B-A3B 的骨干依然延续了 Qwen3.5-35B-A3B 的“10 × (3 层 GDN + 
 
 ---
 
-# 第 2 章 Checkpoint 逐张量拆账：为什么 FP8 没把 GPU 权重砍半
+# 第 2 章 Checkpoint 逐张量拆账：FP8 仅缩减 45.4% GPU 权重的原因
 
 直接看 Hugging Face 页面上显示的磁盘总大小（BF16 113.65 GB、FP8 60.16 GB）会得出完全错误的买卡结论——因为那里面包含了一张根本不常驻显存的 20.48B n-gram 嵌入表。我们在 2026-12-11 直接读取三个公开仓库所有 `.safetensors` 分片的 JSON 文件头，按模块归类统计了全部张量精确字节，并与 vLLM 官方 recipe（`recipes/models/Qwen/Qwen4-35B-A3B.yaml`）的 `vram_minimum_gb` 逐项核对 [[1]](https://huggingface.co/Qwen/Qwen4-35B-A3B)[[2]](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)[[7]](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)[[5]](https://github.com/vllm-project/vllm/blob/6f7845a963/recipes/models/Qwen/Qwen4-35B-A3B.yaml)。
 
@@ -88,9 +88,9 @@ vLLM recipe 里的 `vram_minimum_gb`（FP8 写 48 GB、BF16 写 88 GB）源码�
 从这张明细表能直接读出三条工程推论：
 - **没有“均匀量化”**：官方 FP8 刻意保住了所有对数值分布最敏感的非专家层（`embed_lm_head`、GDN 线性递推投影、Hyper-Connections 门控、QSA 投影、Indexer 和视觉塔），合计 6.54 GB 纹丝不动；只压缩占主干 88.6% 体积的 `moe_experts`、独立 `mtp` 和主机 `ngram_ple_embed`。
 - **跳过视觉塔和 MTP 省不了大头**：传 `--language-model-only` 省下的视觉塔只有 **0.83 GiB**（0.89 GB）；不开 MTP 省下的独立草稿权重在 FP8 下只有 **0.85 GiB**（模型卡称“2B MTP”是连同共享的 1.017B `embed_tokens`/`lm_head` 一起算的，独立加载只多 0.859B 参数）。真正决定一张卡放不放得下的，永远是 30.01 GiB 的 FP8 MoE 专家与 60.00 GiB 的 BF16 MoE 专家。
-- **社区 NVFP4 不能直接套进 vLLM 官方 recipe**：`RadixArk/Qwen4-35B-A3B-NVFP4` 把路由专家压到 16.88 GiB、GPU 主干压到 24.57 GiB，但它没有 `model.safetensors.index.json`（11 个分片按命名约定切分），且 vLLM 官方 recipe 未收该变体；在 vLLM 上落地生产优先用官方 FP8 或 BF16，想拿 32 GB 卡跑社区 NVFP4 请对照 SGL-26。
+- **社区 NVFP4 不能直接套进 vLLM 官方 recipe**：`RadixArk/Qwen4-35B-A3B-NVFP4` 把路由专家压到 16.88 GiB、GPU 主干压到 24.57 GiB，但它没有 `model.safetensors.index.json`（11 个分片按命名约定切分），且 vLLM 官方 recipe 未收该变体；在 vLLM 上生产部署优先用官方 FP8 或 BF16，想拿 32 GB 卡跑社区 NVFP4 请对照 SGL-26。
 
-> **回到主线**：把 56.82B 张量按模块摊平后，官方 FP8 的真实落地门槛落定为“GPU 36.95 GiB + 主机 RAM 19.07 GiB”，BF16 落定为“GPU 67.69 GiB + 主机 RAM 38.15 GiB”，后续所有容量推算都从这组实测数字出发。
+> **回到主线**：把 56.82B 张量按模块摊平后，官方 FP8 的真实部署门槛落定为“GPU 36.95 GiB + 主机 RAM 19.07 GiB”，BF16 落定为“GPU 67.69 GiB + 主机 RAM 38.15 GiB”，后续所有容量推算都从这组实测数字出发。
 
 ---
 
@@ -111,7 +111,7 @@ vLLM recipe 里的 `vram_minimum_gb`（FP8 写 48 GB、BF16 写 88 GB）源码�
    - BF16 占用 $8192 \times 9 \times 2 = 147,456\text{ B} = \mathbf{144.0\text{ KiB}}$（0.141 MiB）。
 3. **单页总状态**：$61.406 + 0.141 = \mathbf{61.547\text{ MiB}}$（约 61.5 MiB）。
 
-## 3.2 为什么 `--enable-prefix-caching` + MTP `k=3` 会把它放大到 314.2 MiB
+## 3.2 `--enable-prefix-caching` 加 MTP `k=3` 放大至 314.2 MiB 的原因
 
 只算单页 61.5 MiB 就以为 16 并发只占 1 GiB，会漏算两笔倍数放大：
 
@@ -184,7 +184,7 @@ $$10 \times 2\text{ (K/V)} \times 2\text{ (heads)} \times 144\text{ B} = \mathbf
 
 ---
 
-# 第 5 章 20.48B PLE n-gram 表与四级存储后端：为什么放主机 RAM 几乎不掉速
+# 第 5 章 20.48B PLE n-gram 表与四级存储后端：常驻主机 RAM 几乎无降速的机制
 
 ![Qwen4 推理热路径：四路 HC、异步 PLE 预取与双层 QSA Indexer](assets/27-qwen4-35b-a3b-deploy/fig-06.svg)
 
@@ -194,7 +194,7 @@ $$10 \times 2\text{ (K/V)} \times 2\text{ (heads)} \times 144\text{ B} = \mathbf
 
 - **质数模表布局**（`nvidia/ngram_embedding.py:275-345`）：`Qwen4ExpNGramEmbedding` 用 `_splitmix64` 和 `_nth_prime_after` 为 bigram 与 trigram 的 16 个哈希头（`heads_per_ngram=8`，`(3-1)×8=16`）各自构造互质哈希表段，总计 10,000,000 行基准（按 512 对齐）。
 - **每 token 传输量极小**：不管表本身是 20 GB 还是 41 GB，decode 阶段单个 token 只需取 16 个头对应的一行向量（最终维 2,048，FP8 约 2 KiB、BF16 约 4 KiB）。即使 batch=64，单步总 PCIe 读取量也不到 256 KiB，在 PCIe Gen5 x16（64 GB/s）上传输只需微秒级。
-- **提前一层发起异步预取**（`nvidia/model.py:288, 610`）：由于 `ple_layer_ids = [2]`，vLLM 在 `(layer_idx + 1) in ple_layer_ids`（也就是第 1 层运行期间）调用 `_start_layer_ple_prefetch` → `ngram_embedding.start_prefetch(ngram_ids)`，把主机 RAM 的异步取行和第 1 层 GDN + MoE 的 GPU 计算完全重叠，等执行流走到第 2 层时直接 `finalize_prefetch` 拿到结果。
+- **提前一层发起异步预取**（`nvidia/model.py:288, 610`）：由于 `ple_layer_ids = [2]`，vLLM 在 `(layer_idx + 1) in ple_layer_ids`（也就是第 1 层运行期间）经 `_start_layer_ple_prefetch` 调用 `ngram_embedding.start_prefetch(ngram_ids)`，把主机 RAM 的异步取行和第 1 层 GDN + MoE 的 GPU 计算完全重叠，等执行流走到第 2 层时直接 `finalize_prefetch` 拿到结果。
 
 ## 5.2 四级存储后端与多 DP 内存爆炸陷阱
 
@@ -305,7 +305,7 @@ vllm serve Qwen/Qwen4-35B-A3B-FP8 \
 - 昇腾 A2（910B）用 `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` 跑 `Eco-Tech/Qwen4-35B-A3B-w4a8`，配 `--tensor-parallel-size 2 --enable-expert-parallel --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'`；
 - 真武 M890 单卡 TP1 跑 BF16/FP8，810E 用 TP2 + EP 跑 BF16，二者均设 `VLLM_ENGINE_READY_TIMEOUT_S=3600`。
 
-## 7.2 同一模型跨三套引擎怎么选
+## 7.2 同一模型跨三套引擎的选型分工
 
 ![三套引擎各有所长：vLLM 省 KV，SGLang 拼吞吐，llama.cpp 省内存](assets/27-qwen4-35b-a3b-deploy/fig-05.svg)
 
@@ -315,7 +315,7 @@ vllm serve Qwen/Qwen4-35B-A3B-FP8 \
 | 96 GB PRO 6000 / 32 GB RTX 5090 拼高吞吐或短中上下文 | **SGLang**（SGL-26） | NVFP4 + DFlash2（PRO 6000 ShareGPT c=32 实测 1,757.2 tok/s）、5090 248.74 tok/s、BF16 GDN 状态省一半 |
 | 24–32 GB 本地消费卡、Mac 或主机 RAM 受限 | **llama.cpp**（LCPP-23） | `--lazy-mode auto` 把 10.73–20.27 GiB PLE 留在 SSD mmap 不占 RAM/VRAM，支持 `-ot` 按层卸载 MoE 专家 |
 
-> **回到主线**：NVIDIA Hopper/Blackwell 吃透 NVFP4 KV、AMD MI35x 吃透 MXFP4 + `--monokernel`、DGX Spark 避开 SM121 旧镜像与驱动坑；超出 vLLM 擅长区（如 32 GB 卡或高并发 DFlash2）时直接按三引擎分工切走，不硬扛。
+> **回到主线**：NVIDIA Hopper/Blackwell 吃透 NVFP4 KV、AMD MI35x 吃透 MXFP4 + `--monokernel`、DGX Spark 避开 SM121 旧镜像与驱动坑；超出 vLLM 擅长区（如 32 GB 卡或高并发 DFlash2）时直接按三引擎分工切换，避免勉强承载。
 
 ---
 
@@ -334,7 +334,7 @@ Qwen4-35B-A3B checkpoint 自带 1 层全注意力 MTP（`mtp_num_hidden_layers=1
 - 独立 MTP 权重：FP8 占 **0.85 GiB**（0.91 GB），BF16 占 **1.60 GiB**（1.72 GB）；
 - GDN + PLE 状态槽增幅：`align` 模式下单序列从 `k=0` 的 123.0 MiB 增至 **314.2 MiB**（**+191.2 MiB/序列**）。
 
-上线后怎么确认 MTP 真的赚回了这笔显存？不要看客户端主观体感，按 VLLM-25 同款方法在压测前后各抓一次 Prometheus `/metrics` 快照，用 `27-qwen4-35b-a3b-deploy/bench_checks.py` 算计数器差值：
+上线后怎么确认 MTP 真的赚回了这笔显存？不要凭客户端主观感受判断，按 VLLM-25 同款方法在压测前后各抓一次 Prometheus `/metrics` 快照，用 `27-qwen4-35b-a3b-deploy/bench_checks.py` 算计数器差值：
 $$\text{acceptance\_rate} = \frac{\Delta \text{vllm:spec\_decode\_num\_accepted\_tokens\_total}}{\Delta \text{vllm:spec\_decode\_num\_draft\_tokens\_total}}, \quad \text{mean\_accept\_len} = 1 + k \cdot \text{acceptance\_rate}$$
 
 如果业务是代码补全、结构化 JSON 或长文档摘录，平均接受长度通常能稳在 2.5–3.5（`k=3` 理论满值为 4.0）；若是高温度创意写作、接受率掉到 0.3 以下，MTP 的草稿校验与额外状态槽反而拖慢高并发吞吐，应果断去掉 `--speculative-config`。
@@ -345,7 +345,7 @@ $$\text{acceptance\_rate} = \frac{\Delta \text{vllm:spec\_decode\_num\_accepted\
 
 # 第 9 章：单流 Decode 带宽理论墙、原生分词器与业务接口
 
-MoE 模型的单流 decode（`batch=1`）和稠密模型一样受显存带宽限制，但每生成一个 token **不是读完整份 39.68 GB / 72.69 GB 权重**，而是只读：
+MoE 模型的单流 decode（`batch=1`）和稠密模型一样受显存带宽限制，但每生成一个 token **仅读取激活子集**，无须扫描整份 39.68 GB 或 72.69 GB 权重，具体包括：
 - 全部常驻非专家层（`embed_lm_head`、30 层 GDN、10 层 QSA、HC、共享专家、router 等，BF16 保持约 5.65 GB，不含视觉塔与主机 PLE）；
 - 加上每层 256 个路由专家里被激活的 **8 个**（占全部路由专家的 $8 / 256 = 1/32$：FP8 下 $32.22 / 32 \approx 1.01\text{ GB}$，BF16 下 $64.42 / 32 \approx 2.01\text{ GB}$）；
 - 再加上每步单请求小量激活读写、GDN 状态（61.5 MiB）与 10 层 QSA 被选中的 2,048 token NVFP4 KV（约 12 MiB）。
@@ -432,7 +432,7 @@ python3 commands.py --gpu dgxspark --quant fp8
 
 ## 10.3 冒烟、压测与 `/metrics` 接受率脚本
 
-服务就绪后运行 `bench.sh`（自动执行关思考/开思考/工具调用冒烟、抓取 `/metrics` 前快照、`vllm bench serve` 压测、抓取 `/metrics` 后快照并交 `bench_checks.py` 算真实接受率）：
+服务就绪后运行 `bench.sh`（自动执行关思考、开思考与工具调用冒烟、抓取 `/metrics` 前快照、`vllm bench serve` 压测、抓取 `/metrics` 后快照并交 `bench_checks.py` 算真实接受率）：
 
 ```bash
 MODEL=Qwen/Qwen4-35B-A3B-FP8 PORT=8000 ./serve.sh
@@ -452,18 +452,18 @@ URL=http://127.0.0.1:8000 ./bench.sh
 
 ## 10.5 上线前十条核对清单
 
-1. **版本门禁**：确认使用 `vllm/vllm-openai:qwen4`（DGX Spark 用 `nightly`）或 `vllm>=0.36.0` nightly wheel，不要用 `v0.35.0` 正式版硬跑。
+1. **版本核对**：确认使用 `vllm/vllm-openai:qwen4`（DGX Spark 用 `nightly`）或 `vllm>=0.36.0` nightly wheel，不要用 `v0.35.0` 正式版硬跑。
 2. **显存与主机 RAM 双账**：FP8 留 ≥48 GB 显存 + ≥32 GB 主机 RAM（含 19.07 GiB PLE）；BF16 留 ≥88 GB 显存 + ≥56 GB 主机 RAM（含 38.15 GiB PLE）。
 3. **多 DP 必开共享内存**：DP > 1 时启用 `dp_shared_memory=True`，防止主机内存按 DP 数线性爆炸。
 4. **KV 精度确认**：Hopper / Blackwell 显式传 `--kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8`；确认启动日志没有回退到 FP8/BF16。
 5. **并发与状态池配平**：按 314.2 MiB/序列 × max_num_seqs（TP1, `align`, MTP `k=3`）预留固定状态池，不要在 80 GB 卡上把 `--max-num-seqs` 设得过大。
 6. **超时与预热**：首次启动设 `VLLM_ENGINE_READY_TIMEOUT_S=3600`（DGX Spark ≥1800）并预拉 `flashinfer download-kernels`。
 7. **分词器与 Parser**：保留 `--trust-remote-code --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`，不要覆盖 `--chat-template`。
-8. **业务端思考与采样**：关思考传 `reasoning_effort="none"`；思考/非思考采样参数分开封装，多轮 Agent 不要盲目降到 `low`。
+8. **业务端思考与采样**：关思考传 `reasoning_effort="none"`；思考与非思考采样参数分开封装，多轮 Agent 不要盲目降到 `low`。
 9. **视觉按需开关**：纯文本业务加 `--language-model-only` 省 0.83 GiB 显存并规避旧驱动 PTX 问题。
-10. **MTP 验收闭环**：用 `bench_checks.py` 对压测前后 `/metrics` 算真实接受率，接受率偏低时下线 `--speculative-config` 释放每序列 191.2 MiB 状态池。
+10. **MTP 接受率验收**：用 `bench_checks.py` 对压测前后 `/metrics` 算真实接受率，接受率偏低时下线 `--speculative-config` 释放每序列 191.2 MiB 状态池。
 
-> **回到主线**：把 6 类高频故障和 10 条上线前检查逐一钉死，Qwen4-35B-A3B 在 vLLM 里的显存、主机 RAM、NVFP4 KV、MTP 与业务接口五条线才算全部闭环。
+> **回到主线**：把 6 类高频故障和 10 条上线前检查逐一钉死，Qwen4-35B-A3B 在 vLLM 里的显存、主机 RAM、NVFP4 KV、MTP 与业务接口五条线才算全部核验通过。
 
 ---
 
@@ -473,13 +473,6 @@ URL=http://127.0.0.1:8000 ./bench.sh
 - **上游硬件验证状态来自 2026-12-08 recipe**：H100/H200/B200/B300/GB200/PRO 6000/DGX Spark/MI350X/MI355X/M890/810E 的支持状态、GB200 的 460 s 启动记录与 AMD `--monokernel` 的 −22% 单流步延迟降幅均转引自 `recipes/models/Qwen/Qwen4-35B-A3B.yaml`，未自行重测。
 - **激活与 CUDA Graph 预留为固定经验项**：`deploy_planner.py` 中 `other = 2.52 GiB` 为经验近似，不同 `--max-num-batched-tokens` 和 CUDA Graph 捕获档位会带来 ±1–2 GiB 浮动。
 - **vLLM 0.36.0 正式版尚未发布**：截至 2026-12-11 仍须依赖 nightly wheel 或 `vllm/vllm-openai:qwen4` 镜像，部分命令行参数名称在正式版发布时可能微调。
-
-# 修订记录
-
-| 日期 | 版本 | 说明 |
-|---|---|---|
-| 2026-12-11 | v1.0 | 初版发布，锚定 Qwen4-35B-A3B（`c93e56b887`）与 vLLM 主干 `6f7845a963`（`v0.35.0` / 0.36 nightly），配套 10 场景 CPU 规划器与 17 单测 |
-| 2026-12-12 | v2.0 | 对齐 VLLM-25 深度与结构全面扩写至 10 章、8 张图：补齐 11 项 safetensors 逐张量拆账、Hyper-Connections 多流、`nvidia/qsa.py` + `common/qsa_indexer.py` + `nvidia/ngram_embedding.py` + `nvidia/mtp.py` 源码走读、四平台 recipe、12 配置总表、原生分词器与 6 类故障排障 |
 
 # 参考文献
 

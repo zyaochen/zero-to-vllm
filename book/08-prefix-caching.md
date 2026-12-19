@@ -42,7 +42,7 @@ def hash_block_tokens(hash_function, parent_block_hash, curr_block_token_ids, ex
 
 父哈希放在三元组的第一位，第 i 块的哈希就依赖第 0 到 i−1 块的全部内容。这就是“前缀”的含义：改第 17 个 token（bs=16 时在块 1），块 0 不变，块 1 变；块 2 的 token 一个没动，但父哈希变了，它也变。模拟里的单测 `test_change_propagates_right_only` 验证的就是这件事。第一块没有父亲，用 `NONE_HASH` 代替。
 
-## 1.1 种子：为什么默认不随机
+## 1.1 种子：默认使用固定种子的原因
 
 `NONE_HASH` 是链的起点，它怎么来决定了不同进程、不同机器算出的哈希是否一致（[kv_cache_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/core/kv_cache_utils.py) 96–160 行）。规则是三层：设置了 `PYTHONHASHSEED` 就用它。没设、且哈希算法是 sha256 或 sha256_cbor 这类密码学哈希，用固定字符串 `"vllm-none-hash"`（108 行 `DEFAULT_NONE_HASH_SEED`）。算法是 xxhash 这类非密码学哈希，用 `os.urandom` 随机种子并打一条警告。
 
@@ -254,7 +254,7 @@ $ python3 sim_prefix_cache.py --scenario pool
 
 驱逐列的单位不同：vLLM 和 SGLang page=16 是块或页（16 token），SGLang page=1 是 token，所以 403,145 和 23,064 不能直接比，折成 token 后 vLLM 的 23,064 块约是 369K token，量级相当。抢占重算差得多：40K 时 vLLM 重算 4,709 个 token，SGLang 是 3 万多。一个原因是第 4 章说的被 retract 的请求不插树，重来时没有缓存可用；另一个是 SGLang 在 extend 之后才去重，一个 chunk 计算期间重复的那份也占着槽位，池子紧张时更容易挤出抢占，60K 时 vLLM 已经不抢占而 SGLang 还有一两千 token 的重算，主要是后者。
 
-> 💡 这一章的结论直接对应调参：命中率掉了，先看 KV 池大小和并发，块大小往后放。`vllm:kv_cache_usage_perc` 只统计被请求持有的块，挂在 LRU 里的缓存块算空闲，所以它不高也不代表缓存够用。判断缓存是否被挤，要看命中率随负载上升是否下降。能做的事按效果排：提高 `gpu_memory_utilization`，降低 `max_num_seqs` 让 running 少占块，或者用 VLLM-14 的 CPU 卸载把缓存层扩到主存。
+> 💡 这一章的结论直接对应调参：命中率掉了，先看 KV 池大小和并发，块大小往后放。`vllm:kv_cache_usage_perc` 只统计被请求持有的块，挂在 LRU 里的缓存块算空闲，所以这一指标偏低时，缓存空间仍可能不足。判断缓存是否被挤，要看命中率随负载上升是否下降。能做的事按效果排：提高 `gpu_memory_utilization`，降低 `max_num_seqs` 让 running 少占块，或者用 VLLM-14 的 CPU 卸载把缓存层扩到主存。
 
 # 第 7 章：SGLang 的 radix 树与 cache-aware 调度
 
@@ -433,7 +433,7 @@ curl -fsS http://127.0.0.1:8000/metrics
 
 ## 11.5 读源码的顺序
 
-kv_cache_utils.py 60（组号后缀）→ 96–160（种子）→ 637–707（extra_keys、`hash_block_tokens`）→ 953（增量哈希）→ block_pool.py 36–96（不去重的哈希表）→ 202–300（查、登记）→ 706、769、792、816（分配、驱逐、touch、释放）→ kv_cache_manager.py 266–328、612–626 → single_type_kv_cache_manager.py 743、956–1064、1066–1145 → kv_cache_coordinator.py 806–941 → kv_cache_planning.py 522–552。设计文档读 prefix_caching.md 和 hybrid_kv_cache_manager.md。SGLang 读 mem_cache/radix_cache.py、common.py、managers/schedule_policy.py。trace_prefix.md 里有逐行对照表。
+按顺序依次读 kv_cache_utils.py 60（组号后缀）、96–160（种子）、637–707（extra_keys、`hash_block_tokens`）与 953（增量哈希），block_pool.py 36–96（不去重的哈希表）、202–300（查、登记）与 706、769、792、816（分配、驱逐、touch、释放），kv_cache_manager.py 266–328、612–626，single_type_kv_cache_manager.py 743、956–1064、1066–1145，kv_cache_coordinator.py 806–941，以及 kv_cache_planning.py 522–552。设计文档读 prefix_caching.md 和 hybrid_kv_cache_manager.md。SGLang 读 mem_cache/radix_cache.py、common.py、managers/schedule_policy.py。trace_prefix.md 里有逐行对照表。
 
 > 📌 **核对清单**
 > - 能写出块哈希的三元组，解释为什么改一个 token 右边全部失配、cache_salt 为什么只进第一块。

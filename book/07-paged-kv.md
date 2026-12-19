@@ -19,7 +19,7 @@
 1. **浪费主要来自预留，分块本身浪费很少**。论文条件下（15,696 个槽位、max_len 2048、ShareGPT 分布），按最大长度整段预留时只有 23.2% 的槽位存着真实 KV；即使提前知道输出长度，也有 39.4% 是“给以后留的”。按块分配把预留降到 0，有效占比 91.4%，平均批是整段预留的 3.9 倍。
 2. **空闲队列有方向**。vLLM 的空闲块是一条手写双向链表。没有哈希的块释放时插到队头，马上复用。有哈希的块接到队尾，尽量晚复用。同一请求的块倒序交回，链尾的块先被驱逐。缓存块要等被重新分出去的那一刻才驱逐，释放时只是挂回队列。
 3. **按需分配的代价是抢占**。同一负载下 paged 发生了 1538 次抢占，每次都要重算。V1 只有重算，没有换出；默认抢 running 队尾那条。watermark 0.05 把抢占降到 272 次，平均批只从 27.5 降到 26.8。
-4. **调度器只认块号，槽位由 worker 现算。**`slot = block_table[pos // bs] × bs + pos % bs` 由一个 Triton kernel 在 GPU 上算，多出来的位置填 −1，写 KV 的 kernel 遇到负数直接返回。CUDA graph 按固定 token 数捕获也不会写坏别人的 KV，靠的就是这一点。
+4. **调度器只认块号，槽位由 worker 现算**。`slot = block_table[pos // bs] × bs + pos % bs` 由一个 Triton kernel 在 GPU 上算，多出来的位置填 −1，写 KV 的 kernel 遇到负数直接返回。CUDA graph 按固定 token 数捕获也不会写坏别人的 KV，靠的就是这一点。
 5. **block_size 16 附近几乎免费**。从 1 到 16，ShareGPT 的碎片只多了 1.3 个百分点，块表和池块数都缩小 16 倍；超过 64 以后碎片快速上升，Alpaca 这类短请求在 256 时碎片到 52.1%。这和论文 7.2 节的结论一致。
 6. **日志里的并发倍数是下限**。9.75x 假设每条请求都写满 40,960；平均上下文 1,024 时同一个池子能放约 389 条。SGLang 默认一页一个 token，没有块内碎片，代价是要按 `max_num_reqs × max_context_len` 预分配一张逐 token 的表：同样配置下 640.2 MiB，vLLM 的块表是 10.0 MiB。
 
@@ -89,7 +89,7 @@ class KVCacheBlock:
 | 概念 | 论文 | vLLM V1 里的对应物 |
 |-|-|-|
 | 物理块 | physical KV block | `KVCacheBlock`（调度器侧元数据）+ `kv_cache[block_id]`（worker 侧张量切片） |
-| 逻辑块 → 物理块 | block table，每项含块号与已填数 | 调度器：`req_to_blocks[req_id]`；worker：`BlockTable.block_table` int32 |
+| 逻辑块到物理块的映射 | block table，每项含块号与已填数 | 调度器：`req_to_blocks[req_id]`；worker：`BlockTable.block_table` int32 |
 | 空闲块管理 | block allocator | `BlockPool` + `FreeKVCacheBlockQueue` |
 | 分配入口 | KV block manager | `KVCacheManager.allocate_slots` |
 | 空位 | — | null block（block 0） |
@@ -99,9 +99,9 @@ class KVCacheBlock:
 
 ![空闲队列兼做 LRU：没用的块插队头马上复用，可能被命中的块排队尾](assets/07-paged-kv/fig-02.svg)
 
-## 3.1 为什么手写双向链表
+## 3.1 手写双向链表的原因
 
-`FreeKVCacheBlockQueue`（kv_cache_utils.py 258 行）的 docstring 第一句就说明了为什么不用 Python 自带的 `deque`：要支持 O(1) 从队列**中间**摘掉一个块。前缀缓存命中时，命中的块可能正躺在空闲队列中间（引用计数为 0，但哈希还在），要把它摘出来给新请求用，`deque.remove` 是 O(n)。为了不输给 C 实现的 `deque`，它不分配任何链表节点对象，直接改块上的 `prev_free_block` / `next_free_block` 两个指针；另外放了一对假头假尾（297 行），保证每个真实块都有前驱和后继，少写几个分支。
+`FreeKVCacheBlockQueue`（kv_cache_utils.py 258 行）的 docstring 第一句就说明了为什么不用 Python 自带的 `deque`：要支持 O(1) 从队列**中间**摘掉一个块。前缀缓存命中时，命中的块可能正躺在空闲队列中间（引用计数为 0，但哈希还在），要把它摘出来给新请求用，`deque.remove` 是 O(n)。为了不输给 C 实现的 `deque`，它不分配任何链表节点对象，直接改块上的 `prev_free_block` 和 `next_free_block` 两个指针；另外放了一对假头假尾（297 行），保证每个真实块都有前驱和后继，少写几个分支。
 
 ```python
 # kv_cache_utils.py 391：从中间摘块，三行指针操作
@@ -181,7 +181,7 @@ $ python3 sim_block_pool.py --scenario trace
 
 > 💡 V1 默认开前缀缓存（`enable_prefix_caching = True`，config/cache.py 257 行），所以线上跑的基本是第二种行为：结束的请求把块挂到 LRU 队尾，显存并没有“释放”。`vllm:kv_cache_usage_perc` 统计的是被请求持有的块，挂在队里的缓存块算空闲。看到用量不高、前缀命中率却很高，说的就是这批块。
 
-还有一个细节和异步有关。开着 KV connector 等需要延迟释放的场景时，调度器的 `_free_request_blocks`（scheduler.py 3082 行）不会马上还块，而是先放进 `deferred_frees`，等到可能还在写这些块的那一步 GPU 确认跑完，再交回池子。否则一个块刚还回去就被别人分走，旧的写入还没落地，KV 就被写坏了。
+还有一个细节和异步有关。开着 KV connector 等需要延迟释放的场景时，调度器的 `_free_request_blocks`（scheduler.py 3082 行）不会马上还块，而是先放进 `deferred_frees`，等到可能还在写这些块的那一步 GPU 确认跑完，再交回池子。否则一个块刚还回去就被别人分走，旧的写入还没写完，KV 就被写坏了。
 
 # 第 4 章 allocate_slots：一个请求要块时过几道关
 
@@ -274,7 +274,7 @@ paged bs=16       26.8    83  12266    89.4%     0.0%     1.3%     9.3%   272
 
 > 💡 模拟里的抢占没有算前缀缓存，每次都是全量重算，所以高估了抢占的代价；但它也没算时间，一次抢占在真实服务上意味着这条请求的输出停顿一段时间，再加一次 prefill。判断自己的服务要不要调，先看 `vllm:num_preemptions` 计数器的增长速度和 KV 用量。偶尔几次不用管；持续增长，按影响从大到小依次考虑：提高 `gpu_memory_utilization`、降低 `max_num_seqs`、设一个小的 `watermark`。
 
-SGLang 的对应机制叫撤回（retract）。decode 步发现显存不够时，`retract_decode`（[[5]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py) schedule_batch.py 3458 行）按 `(len(output_ids), −len(origin_input_ids))` 从大到小排序，从末尾开始撤，也就是**输出最少的先撤**，输出一样多时输入更长的先撤，至少保留一条。撤回的请求释放 KV、回到等待队列。它还配了一个 `new_token_ratio`：收请求时按“每条 running 请求以后还要多少 token”的估计值预留，初值 0.7，600 步内衰减到 0.7 × 0.14，发生撤回时再调高。vLLM 不做这种估计，收请求时只看当前要多少块，靠抢占兜底，水位是唯一的预留手段。
+SGLang 的对应机制叫撤回（retract）。decode 步发现显存不够时，`retract_decode`（[[5]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/managers/schedule_batch.py) schedule_batch.py 3458 行）按 `(len(output_ids), −len(origin_input_ids))` 从大到小排序，从末尾开始撤，也就是**输出最少的先撤**，输出一样多时输入更长的先撤，至少保留一条。撤回的请求释放 KV、回到等待队列。它还配了一个 `new_token_ratio`：收请求时按“每条 running 请求以后还要多少 token”的估计值预留，初值 0.7，600 步内衰减到 0.7 × 0.14，发生撤回时再调高。vLLM 不做这种估计，收请求时只看当前要多少块，不够时靠抢占回收，水位是唯一的预留手段。
 
 # 第 6 章 worker 侧：块表与 slot_mapping
 
@@ -313,7 +313,7 @@ slot_ids = block_numbers * KV_CACHE_BLOCK_SIZE + pos % KV_CACHE_BLOCK_SIZE
 
 混合模型（比如滑动窗口层 + 全注意力层，或者 Mamba 层）每个 KV 组一张块表，由 `MultiGroupBlockTable`（208 行）管。Mamba / GDN 这类组的 `SlotMappingMode` 是 `NONE`，块表被当成状态槽的索引，不按 token 算槽号。
 
-# 第 7 章 block_size：为什么是 16
+# 第 7 章 block_size：默认取 16 的依据
 
 ![block_size 16 是个拐点：再小块表变宽，再大碎片陡增](assets/07-paged-kv/fig-05.svg)
 
@@ -337,7 +337,7 @@ alpaca      256    44.6   1319   26.4%   52.1%    14       8       61
 
 所以今天 vLLM 的块大小其实由注意力后端决定。`CacheConfig.DEFAULT_BLOCK_SIZE = 16`（config/cache.py 185 行），但启动时 `update_block_size_for_backend`（platforms/interface.py 754 行）会问每个后端支持什么：FlashAttention 是 `MultipleOf(16)`（XPU 上 64），FlashMLA 只支持 64，CUTLASS MLA 只支持 128。用户没指定 `--block-size` 时自动换成后端偏好的值，日志里是 `Setting kv cache block size to %d for %s backend(s).`。如果管理器的块大小和 kernel 的块大小不一致，`prepare_kernel_block_sizes`（worker/utils.py 630 行）会把一个管理器块拆成几个 kernel 块，称为虚拟块。所以跑 DeepSeek 这类 MLA 模型时块大小通常是 64 或更大，Alpaca 那种短请求的碎片问题会真实出现。
 
-# 第 8 章 回到 H100：9.75x 是怎么算的
+# 第 8 章 回到 H100：9.75x 的计算方法
 
 ![H100 + Qwen3-8B：日志里的 9.75x 是最坏情况，真实并发由平均上下文决定](assets/07-paged-kv/fig-06.svg)
 
@@ -405,7 +405,7 @@ page_size 由后端决定的情况越来越多：MUSA 和 HIP vectorized_5d 默�
 |  | vLLM V1 | SGLang |
 |-|-|-|
 | 默认粒度 | 16 token / 块（后端可改到 64、128） | 1 token / 页（MLA、FA4、TRT-LLM 后端 32–128） |
-| 空闲结构 | Python 双向链表，带假头假尾 | GPU int64 张量，切片 / 拼接 |
+| 空闲结构 | Python 双向链表，带假头假尾 | GPU int64 张量，通过切片和拼接维护 |
 | 映射表 | block_table int32 [reqs, 块数]，CPU + GPU | req_to_token int32 [reqs+1, ctx+4]，GPU |
 | 写 KV 的槽号 | 每步 Triton kernel 现算 slot_mapping | 分配时直接得到 out_cache_loc |
 | 前缀缓存 | 块哈希 + LRU 空闲队列（VLLM-08） | RadixCache 树，token 粒度（page_size 1 时） |
@@ -469,7 +469,7 @@ curl -fsS http://127.0.0.1:8000/metrics
 
 ## 10.5 读源码的顺序
 
-kv_cache_utils.py 162（`KVCacheBlock`）→ 258–470（`FreeKVCacheBlockQueue`）→ block_pool.py 137–192（建池、null block）→ 706、769、792、816（分配、驱逐、touch、释放）→ single_type_kv_cache_manager.py 176、370、591 → kv_cache_manager.py 379–620（`allocate_slots`）→ scheduler.py 911–975、1799（抢占）→ worker/block_table.py 29、49、153、305 → csrc/cache_kernels.cu 279。容量相关看 kv_cache_utils.py 1061–1154。SGLang 读 mem_cache/allocator/token.py、paged.py、memory_pool.py 376 和 schedule_batch.py 3458。trace_paged.md 里有逐行对照表。
+按顺序依次读 kv_cache_utils.py 162（`KVCacheBlock`）与 258–470（`FreeKVCacheBlockQueue`），block_pool.py 137–192（建池、null block）与 706、769、792、816（分配、驱逐、touch、释放），single_type_kv_cache_manager.py 176、370、591，kv_cache_manager.py 379–620（`allocate_slots`），scheduler.py 911–975、1799（抢占），worker/block_table.py 29、49、153、305，以及 csrc/cache_kernels.cu 279。容量相关看 kv_cache_utils.py 1061–1154。SGLang 读 mem_cache/allocator/token.py、paged.py、memory_pool.py 376 和 schedule_batch.py 3458。trace_paged.md 里有逐行对照表。
 
 > 📌 **核对清单**
 > - 能把 KV 显存分成有效、预留、碎片、空闲四类，说清 Orca (Oracle) 为什么没有碎片仍然浪费近四成。

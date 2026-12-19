@@ -23,8 +23,8 @@ MODEL_PROFILE=moe bash serve_dp_ep.sh dpep
 ```
 
 1. **推理里每种并行都在换一样东西**。TP 用每层两次 all-reduce 换每卡更少的权重和 KV。PP 用流水线空泡换跨机时极少的通信。DP 用重复的权重换互不干扰的批次。EP 用 all-to-all 换不重复存放的专家。DCP 用一次额外的注意力合并换不重复存放的 KV。先问瓶颈是权重、KV、通信还是 TPOT，再选并行方式。
-2. **rank 的排布是 ExternalDP × DP × PP × PCP × TP，TP 在最内层。**`all_ranks.reshape(-1, DP, PP, PCP, TP)`，要哪个维度的组，就把那一维换到最后再按组大小切。所以一个 TP 组总是相邻的 GPU，落在同一台机器的 NVLink 上；EP 组是 DP×PCP×TP 合起来。
-3. **vLLM 的 world_size 不含 DP。**`-tp 8 -dp 8` 是 64 张卡；SGLang 的 `--tp 8 --attn-dp-size 8` 是 8 张卡，attn DP 在 TP 组里面切。两边迁移时最容易把卡数算错。
+2. **rank 的排布是 ExternalDP × DP × PP × PCP × TP，TP 在最内层**。`all_ranks.reshape(-1, DP, PP, PCP, TP)`，要哪个维度的组，就把那一维换到最后再按组大小切。所以一个 TP 组总是相邻的 GPU，落在同一台机器的 NVLink 上；EP 组是 DP×PCP×TP 合起来。
+3. **vLLM 的 world_size 不含 DP**。`-tp 8 -dp 8` 是 64 张卡；SGLang 的 `--tp 8 --attn-dp-size 8` 是 8 张卡，attn DP 在 TP 组里面切。两边迁移时最容易把卡数算错。
 4. **MLA 在 TP 下不省 KV**。每张 TP 卡都存完整的 latent，DeepSeek-V3 每卡每 token 70,272 B，TP8 时 8 张卡存的是同一批 token。DP8+EP8 把这份重复去掉，8×H200 上全部 KV 从 617k token 变成 314.6 万，单个引擎反而只剩 39.3 万。
 5. **TP 的通信次数跟层数走，EP 的字节跟 batch 和 top-k 走**。Llama-70B TP8 每个 decode step 161 次 all-reduce，和 batch 无关；DeepSeek-V3 DP8+EP8 是 116 次 a2a，全组摊到每个 token 5.57 MiB，TP8 是 23.54 MiB。
 6. **MoE 的 DP rank 必须一起走**。只要全局还有活，没活的 rank 也要跑 1 token 的 dummy batch，因为 dispatch / combine 要 EP 组里每个 rank 到场。全局状态每 16 步同步一次，所以一个 wave 最多多跑 15 步空转；token 数会被补齐到全组最大的 CUDA Graph 尺寸，一个 rank 走 eager，全组都走 eager。
@@ -42,7 +42,7 @@ Llama-3.1-70B 的 BF16 权重 131 GiB，一张 H100 80 GB 放不下，这是权�
 
 | 并行 | 切什么 | 每步通信 | 推理里的典型用途 |
 |-|-|-|-|
-| TP（张量并行） | 每层的权重矩阵按列 / 行切；注意力按头切 | 每层 2 次 all-reduce（attention 输出、MLP 输出） | 单机内放下大模型，压低 TPOT |
+| TP（张量并行） | 每层的权重矩阵按列或按行切分；注意力按头切 | 每层 2 次 all-reduce（attention 输出、MLP 输出） | 单机内放下大模型，压低 TPOT |
 | PP（流水线并行） | 按层切段 | 段边界一次 send / recv | 跨机、没有 NVLink、层数不整除卡数 |
 | DP（数据并行） | 不切模型，按请求分 | 稠密模型无；MoE 有 EP 通信和状态同步 | 吞吐随副本线性扩展 |
 | EP（专家并行） | MoE 的专家分到不同卡，每卡存整只专家 | 每个 MoE 层 dispatch + combine 两次 all-to-all | 大 MoE 的专家层，配合注意力 DP |
@@ -177,7 +177,7 @@ DP16+EP16 两机时每卡只放 16 只专家，权重降到 55.8 GiB，每个 DP
 
 ## 3.4 Qwen3-235B：GQA 的复制
 
-Qwen3-235B 有 4 个 KV 头，TP8 时 KV 复制 2 倍，每卡每 token 48,128 B。DP8+EP8 时每卡存全部 4 个头，每 token 192,512 B，是 TP8 的 4 倍。一个 DP rank 只有 289k token，8 个加起来 231 万，还比 TP4×DP2+EP 的 281 万少。GQA 模型的 KV 本来就小，DP 去掉的重复只有 2 倍，换来的是每卡多存一份完整注意力权重，不一定划算。TP8+DCP2 把那 2 倍复制改成按 token 切，一个引擎直接到 289 万，第 9 章细讲。
+Qwen3-235B 有 4 个 KV 头，TP8 时 KV 复制 2 倍，每卡每 token 48,128 B。DP8+EP8 时每卡存全部 4 个头，每 token 192,512 B，是 TP8 的 4 倍。一个 DP rank 只有 289k token，8 个加起来 231 万，还比 TP4×DP2+EP 的 281 万少。GQA 模型的 KV 本来就小，DP 去掉的重复只有 2 倍，换来的是每卡多存一份完整注意力权重，未必划算。TP8+DCP2 把那 2 倍复制改成按 token 切，一个引擎直接到 289 万，第 9 章细讲。
 
 # 第 4 章 TP 的通信：每层两次 all-reduce
 
@@ -218,7 +218,7 @@ TP 的 all-reduce 次数和层数成正比、和 batch 无关；EP 的字节数�
 
 ## 4.2 vLLM 的 all-reduce 不是一个实现
 
-同样一次 `tensor_model_parallel_all_reduce`，在 vLLM 里会按消息大小和硬件走不同的实现。`CudaCommunicator.all_reduce`（[cuda_communicator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/device_communicators/cuda_communicator.py) \~369–445 行）的判断顺序是：FlashInfer all-reduce（默认开，`VLLM_ALLREDUCE_USE_FLASHINFER=1`）→ NCCL symmetric memory → quick all-reduce（ROCm）→ FlashInfer PCIe IPC → AITER（ROCm）→ vLLM 自己的 custom all-reduce → torch symm_mem → PyNccl。前面哪一个说“这个尺寸我能做”，就用哪一个。
+同样一次 `tensor_model_parallel_all_reduce`，在 vLLM 里会按消息大小和硬件走不同的实现。`CudaCommunicator.all_reduce`（[cuda_communicator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/device_communicators/cuda_communicator.py) \~369–445 行）的判断顺序依次为：FlashInfer all-reduce（默认开，`VLLM_ALLREDUCE_USE_FLASHINFER=1`）、NCCL symmetric memory、quick all-reduce（ROCm）、FlashInfer PCIe IPC、AITER（ROCm）、vLLM 自己的 custom all-reduce、torch symm_mem、PyNccl。前面哪一个说“这个尺寸我能做”，就用哪一个。
 
 custom all-reduce 是 vLLM 早期为小消息写的 one-shot / two-shot 内核，靠 CUDA IPC 直接读写别的卡的显存，绕开 NCCL 的启动开销。它的上限按卡和 TP 大小查表（[all_reduce_utils.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/device_communicators/all_reduce_utils.py) 31 行起）：H100（9.0）TP8 只到 256 KiB，TP2 到 64 MiB；B200（10.0）TP8 到 1 MiB。H100 TP8、B=64 的 1 MiB 消息已经超出 custom all-reduce 的范围，会落到 symm_mem 或 NCCL。`should_nccl_symm_mem_allreduce` 的注释说明了取舍：小于 16K 和大于 128K（8 卡）时 NCCL symm mem 更快，中间段 custom all-reduce 的 P2P 更省。
 
@@ -324,7 +324,7 @@ dummy batch 解决的是“到场”，补齐解决的是“形状”。每一�
 
 ## 7.1 一个 MoE 层里发生了什么
 
-GShard 把 MoE 的专家分到不同设备上，token 经过路由后用 all-to-all 发到专家所在的设备，算完再 all-to-all 发回来[[16]](https://arxiv.org/abs/2006.16668)。推理沿用这套结构：router 给每个 token 选 top-k 只专家 → dispatch 把 token 发到专家所在的 rank → 每个 rank 对收到的 token 跑本地专家的 grouped GEMM → combine 把结果发回原 rank 并按路由权重加权求和。DeepSeek-V3 有 58 个 MoE 层，每层 dispatch 和 combine 各一次，所以表里是 116 次 a2a。
+GShard 把 MoE 的专家分到不同设备上，token 经过路由后用 all-to-all 发到专家所在的设备，算完再 all-to-all 发回来[[16]](https://arxiv.org/abs/2006.16668)。推理沿用这套结构：先由 router 给每个 token 选出 top-k 只专家，再由 dispatch 把 token 发到专家所在的 rank，各 rank 对收到的 token 执行本地专家的 grouped GEMM，最后通过 combine 把结果发回原 rank 并按路由权重加权求和。DeepSeek-V3 有 58 个 MoE 层，每层 dispatch 和 combine 各一次，所以表里是 116 次 a2a。
 
 dispatch 发的是 FP8 激活加每 128 维一个 fp32 scale，每 token 7,392 B；combine 发回 BF16，每 token 14,336 B。combine 比 dispatch 重一倍，这也是 DeepEP 区分两个方向分别优化的原因[[10]](https://github.com/deepseek-ai/DeepEP)。
 
@@ -382,7 +382,7 @@ Wide-EP 博客报告，在 CoreWeave 的 H200 + InfiniBand CX-7 集群上，Deep
 
 ![EPLB 的主力是冗余专家：16 卡从 0.552 到 0.805，加副本才到 0.984](assets/11-parallelism/fig-07.svg)
 
-## 8.1 为什么不均衡
+## 8.1 专家负载不均衡的成因
 
 router 选专家看的是 token 内容，不看专家在哪张卡上。真实流量下，少数专家被调用的次数是平均值的好几倍，而 EP 下一个 MoE 层的耗时由最忙的那张卡决定。DeepSeek-V3 的技术报告专门讲了推理侧的冗余专家：根据线上统计找出高负载专家，复制到别的卡上，并定期调整[[4]](https://arxiv.org/abs/2412.19437)。对应的算法开源成了 EPLB[[19]](https://github.com/deepseek-ai/EPLB)，vLLM 的 default policy 就是它的移植（[default.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/distributed/eplb/policy/default.py)）。
 
@@ -391,7 +391,7 @@ router 选专家看的是 token 内容，不看专家在哪张卡上。真实流
 | 步骤 | 函数（default.py 行号） | 做什么 |
 |-|-|-|
 | 1 | `balanced_packing`（22） | 把专家组（DeepSeek-V3 n_group=8）按组负载贪心装进节点；同一组的专家放同一节点，配合 group-limited routing 减少跨节点流量 |
-| 2 | `replicate_experts`（75） | 在每个节点内，每次给“负载 / 副本数”最大的逻辑专家加一个副本，直到填满物理槽位 |
+| 2 | `replicate_experts`（75） | 在每个节点内，每次给负载除以副本数最大的逻辑专家加一个副本，直到填满物理槽位 |
 | 3 | `balanced_packing`（22） | 把物理专家（含副本）装进节点内的 GPU，每卡槽数相同 |
 | 4 | `preserve_intragpu_slots`（191） | 同一张卡上已经存在的专家不挪槽位，减少权重搬运 |
 
@@ -399,7 +399,7 @@ router 选专家看的是 token 内容，不看专家在哪张卡上。真实流
 
 ## 8.3 合成负载下的效果
 
-模拟器的 `eplb` 场景用对数正态分布合成每层 256 只专家的负载（最热专家是平均值的 7.9 倍），比较默认的 linear 放置、round_robin、EPLB 不加冗余和加冗余几种情况。balancedness 的定义和 vLLM 日志一致：各层平均卡负载之和 / 各层最忙卡负载之和（eplb_state.py 631 行）。
+模拟器的 `eplb` 场景用对数正态分布合成每层 256 只专家的负载（最热专家是平均值的 7.9 倍），比较默认的 linear 放置、round_robin、EPLB 不加冗余和加冗余几种情况。balancedness 的定义和 vLLM 日志一致，即各层平均卡负载之和除以各层最忙卡负载之和（eplb_state.py 631 行）。
 
 ```text
 == 合成负载：4 个 MoE 层，每层 256 专家，对数正态 sigma=1.0，一个 step 32,768 次专家调用
@@ -452,7 +452,7 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 -dp 8 -ep --enable-eplb \
 
 第 3 章算过，TP 大于 KV 头数以后，多出来的卡只能复制 KV；MLA 更是每张 TP 卡一份完整的 latent。decode context parallel（DCP）的想法是：既然这些卡存的是同样的头，不如让它们存不同的 token。初版由 Moonshot AI 贡献（PR #23734），NVIDIA 的 Helix 是同一类思路[[21]](https://github.com/vllm-project/vllm/pull/23734)[[22]](https://vllm.ai/blog/2026-08-07-decode-context-parallelism)。开法是 `-dcp N`，DCP 组是 TP 组里相邻的 N 张卡（第 2 章），不增加卡数。
 
-## 9.2 一步 decode 怎么算
+## 9.2 单步 decode 的计算流程
 
 KV 按 token 交错切：`cp_kv_cache_interleave_size=1` 时，第 i 个 token 的 KV 写到 DCP 组里第 i % dcp 张卡。decode 时每张卡只有 1/dcp 的 KV，算出的是局部注意力。vLLM 的 DCP 博客描述了完整流程[[22]](https://vllm.ai/blog/2026-08-07-decode-context-parallelism)：DCP 组内先 all-gather query（每张卡原本只有自己那份头的 query），每张卡用全部 query 对本地 KV 算注意力，同时返回 log-sum-exp（LSE）；再用 LSE 做数值稳定的合并，把局部输出合成完整输出，最后按头 reduce-scatter 回各卡。
 
@@ -490,7 +490,7 @@ vLLM 的 DCP 博客在 8×B200 上跑 Kimi K2.6（NVFP4，MLA），输入中位�
 
 ![同一台 8 卡机，SGLang 的 --tp 8 就是全部卡；vLLM 的 -tp 8 -dp 8 却是 64 卡](assets/11-parallelism/fig-09.svg)
 
-## 10.1 同一种部署两边怎么写
+## 10.1 同一部署在两边引擎的参数写法
 
 模拟器的 `sglang` 场景把 8×H200 跑 DeepSeek-V3 的几种部署按两边的参数写出来：
 
@@ -589,7 +589,7 @@ MODEL_PROFILE=dense bash serve_dp_ep.sh bench
 
 ## 10.5 读源码的顺序
 
-config/parallel.py 45–60、220、542–630、631、889–914、983、1050 → distributed/parallel_state.py 2150–2370 → model_executor/layers/linear.py 436、1011、1653、1817 → vocab_parallel_embedding.py 206、562 → config/model.py 1585–1613、1690 → distributed/device_communicators/cuda_communicator.py 369–445 → all_reduce_utils.py 31、123 → distributed/utils.py 198–240 → config/vllm.py 603–613 → v1/engine/core.py 215、715、1594–1603、2567–2675 → v1/engine/core_client.py 1785–1830 → v1/worker/dp_utils.py 122–187 → ubatch_utils.py 129–148 → model_executor/layers/fused_moe/config.py 1120 → fused_moe/router/base_router.py 45–60 → distributed/eplb/eplb_state.py 466–471、631–642、666–716、850 → eplb/policy/default.py 22、75、103、191、273 → v1/attention/ops/dcp.py 471、939 → v1/attention/backend.py 351、692、822–889。SGLang 读 arg_groups/fields/parallel.py、fields/exec\_.py、overrides.py 1612–1621、parallel_hook.py 318–335。parallel_matrix.md 里有逐行对照。
+按顺序依次读 config/parallel.py 45–60、220、542–630、631、889–914、983、1050，distributed/parallel_state.py 2150–2370，model_executor/layers/linear.py 436、1011、1653、1817，vocab_parallel_embedding.py 206、562，config/model.py 1585–1613、1690，distributed/device_communicators/cuda_communicator.py 369–445，all_reduce_utils.py 31、123，distributed/utils.py 198–240，config/vllm.py 603–613，v1/engine/core.py 215、715、1594–1603、2567–2675，v1/engine/core_client.py 1785–1830，v1/worker/dp_utils.py 122–187，ubatch_utils.py 129–148，model_executor/layers/fused_moe/config.py 1120，fused_moe/router/base_router.py 45–60，distributed/eplb/eplb_state.py 466–471、631–642、666–716、850，eplb/policy/default.py 22、75、103、191、273，v1/attention/ops/dcp.py 471、939，以及 v1/attention/backend.py 351、692、822–889。SGLang 读 arg_groups/fields/parallel.py、fields/exec\_.py、overrides.py 1612–1621、parallel_hook.py 318–335。parallel_matrix.md 里有逐行对照。
 
 > 📌 **核对清单**
 > - 能说出 TP、PP、DP、EP、DCP 各自切的是什么、每步多了什么通信。

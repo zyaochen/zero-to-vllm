@@ -16,14 +16,14 @@ sleep/wake、权重同步和请求迁移应验证状态失效与重建，避免�
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
-1. **vLLM 把负载均衡放在 API server 里，SGLang 拆成独立的 router。**`--data-parallel-size N` 只暴露一个端口，API server 按打分选 engine；sgl-router 是单独的 Rust 进程，站在若干独立的 `launch_server` 前面。
+1. **vLLM 把负载均衡放在 API server 里，SGLang 拆成独立的 router**。`--data-parallel-size N` 只暴露一个端口，API server 按打分选 engine；sgl-router 是单独的 Rust 进程，站在若干独立的 `launch_server` 前面。
 2. **vLLM 内置打分不看前缀**。score = max(client_count × inflight, waiting + running)，有排队时再加 waiting × 6 × max(0, kv − 0.5)。文档自己写着以后“could be made more sophisticated … by incorporating KV cache aware logic”。
-3. **负载快照最快 100 ms 一份，靠本地计数兜底**。64 条请求挤在一个快照窗口里，只看快照会全部落到同一台；加上本地 `waiting += client_count`、扫描起点轮转和 inflight 下限，四台各 16 条。
+3. **负载快照最快 100 ms 一份，靠本地计数补齐**。64 条请求挤在一个快照窗口里，只看快照会全部落到同一台；加上本地 `waiting += client_count`、扫描起点轮转和 inflight 下限，四台各 16 条。
 4. **前缀感知路由省的是 prefill**。4 台副本、128 个前缀合计 709k token、单台 KV 只装 399k 时，轮询命中 66.6%，sgl-router 的 cache_aware prefer 命中 89.3%，实际要算的 prefill 从 3.78M 降到 1.21M，TTFT p50 从 85 ms 降到 23 ms。8 台时 prefill 少 76%。
 5. **热点前缀下 prefer 会压垮一台**。一个前缀占一半流量时，prefer 的请求倾斜 2.32，TPOT p99 55.5 ms；balanced 在首选负载超过备选 2 倍且多 1024 token 时改投，倾斜 1.03，命中率只少 2.1 个百分点。
 6. **K8s 上先配 startupProbe，再把编译缓存放到卷上**。vLLM 文档的 liveness 示例最晚第 80 秒杀容器，而本篇引用的 8B 冷启动时间线是 84 秒、torch.compile 第 67 秒写完缓存，这两个时间是第 1 章示意日志推出来的算例，不是本篇在对应集群上量到的冷启动。按这套数，缓存若留在容器层，每次重启都回到冷启动，就会反复 CrashLoopBackOff。
 7. **sleep level 1 换模型约 1.6 秒，代价是主机内存**。权重卸到 CPU pinned 内存，8 卡各睡一个 8B 要 131 GB；level 2 不占主机内存，唤醒后要 reload_weights，约 5 秒。
-8. **vLLM 的权重同步是四个端点**。init 建 NCCL 组，每步 start → update → finish，外面包 pause / resume。update 失败后模型是半更新状态，`/health` 仍返回 200，只能从 start 重来。
+8. **vLLM 的权重同步是四个端点**。init 建 NCCL 组，每步依次调用 start、update、finish，外面包 pause / resume。update 失败后模型是半更新状态，`/health` 仍返回 200，只能从 start 重来。
 9. **pause 三种模式各有代价**。wait 要等最长那条 rollout，模拟里 52.3 秒。abort 不等，重投要重新 prefill 150k token。keep 不等也不丢，但一条输出会跨两版权重。SGLang 对应 abort / retract / in_place。
 10. **NCCL 广播的下限是 rank 0 那张网卡**。DeepSeek-V3 FP8 共 671 GB，走 400G IB 至少 13.4 秒；同卡共置用 IPC 只传句柄。两家都用 [start, end) 版本段告诉训练端哪些 token 是哪一版权重生成的。
 
@@ -48,7 +48,7 @@ SGLang 的做法是拆开：每个 `sglang.launch_server` 是独立服务，前�
 | 进程 | API server 内的 DPLBAsyncMPClient | 独立 Rust 进程 |
 | 默认策略 | 打分扫描，取最小分 | 不加 `--chat-routing` 是 round_robin；reorg 下是 power_of_two |
 | 看不看前缀 | 不看 | `--policy cache_aware` |
-| 负载信号 | coordinator 快照，最快 100 ms；本地计数兜底 | engine 推送负载报告；router 自己记在飞 |
+| 负载信号 | coordinator 快照，最快 100 ms；本地计数补齐 | engine 推送负载报告；router 自己记在飞 |
 | 横向扩 | `--api-server-count` | router 多副本 + `--kv-peer-selector` |
 
 [[1]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)[[6]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/src/config/cli.rs)
@@ -105,7 +105,7 @@ SGLang 侧，不开 cache_aware 时默认策略要看是否加 `--chat-routing r
 
 ![前缀感知把命中率从 67% 提到 89%，要算的 prefill 少 68%](assets/19-cluster-rl/fig-04.svg)
 
-## 4.1 cache_aware 怎么选
+## 4.1 cache_aware 的选路规则
 
 sgl-router 的 `--policy cache_aware` 先拿到 prompt 在每个 worker 上能命中的最长前缀，来源可以是外部 KV indexer，也可以是 router 本地维护的 radix 树。命中至少 `--cache-affinity-min-matched-tokens`（默认 1024），可选再加一个占 prompt 比例的门槛，过了门槛的 worker 按命中长度降序、负载升序排，第一名是首选[[2]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/README.md)[[7]](https://github.com/sgl-project/sglang/blob/8fabf5e/sgl-router/src/policies/cache_aware.rs)。首选没过准入（在飞数、排队数、KV 使用率等上限），或者没有任何 worker 过门槛，就退回 power_of_two。它只用于普通和 prefill 组，需要 tokenizer。
 
@@ -212,7 +212,7 @@ vLLM 文档的故障排查一节列了探针太紧的两个症状：容器日志
 | 档位 | 权重 | KV | 唤醒 | 适用 |
 |-|-|-|-|-|
 | level 1 | 卸到 CPU 内存 | 丢弃 | `POST /wake_up` 拷回 | 同一个模型来回切；主机内存要装得下 |
-| level 2 | 丢弃（rope 等 buffer 留在 CPU） | 丢弃 | `wake_up?tags=weights` → `collective_rpc reload_weights` → `wake_up?tags=kv_cache` | 换模型、RL 更新权重；主机内存不够时 |
+| level 2 | 丢弃（rope 等 buffer 留在 CPU） | 丢弃 | 依次调用 `wake_up?tags=weights`、`collective_rpc reload_weights` 和 `wake_up?tags=kv_cache` | 换模型、RL 更新权重；主机内存不够时 |
 | level 0 + keep | 不动 | `/release_kv_cache_memory` 释放 | `wake_up?tags=kv_cache` | 只需腾出 KV 那部分 |
 
 [[14]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/features/sleep_mode.md)
@@ -269,7 +269,7 @@ curl -s -X POST "$VLLM/resume"
 
 ## 8.2 失败了 /health 还是 200
 
-README 有一条警告：`/update_weights` 失败时模型停在半更新状态，`/health` 仍然返回 200，`/finish_weight_update` 会被拒绝；再生成之前必须重走一遍完整的 start → update → finish[[18]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/README.md)。这意味着不能拿健康检查判断权重同步是否成功，训练端要自己检查每个端点的返回，失败就重来，同时用 `/weight_info` 核对当前提交的版本号。
+README 有一条警告：`/update_weights` 失败时模型停在半更新状态，`/health` 仍然返回 200，`/finish_weight_update` 会被拒绝；再生成之前必须重走一遍完整的 start、update、finish 流程[[18]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/README.md)。这意味着不能拿健康检查判断权重同步是否成功，训练端要自己检查每个端点的返回，失败就重来，同时用 `/weight_info` 核对当前提交的版本号。
 
 SGLang 的对应有三条路：`/update_weights_from_disk`、`/update_weights_from_tensor`（共置，共享张量）、`/init_weights_update_group` + `/update_weights_from_distributed`（NCCL 组广播）。后两种必须包在 `/begin_weight_update` 和 `/end_weight_update` 之间，`end` 时统一跑量化层的后处理，一次 refit 只付一次后处理的代价；会话外调用、重复 begin、没有 begin 就 end，都返回 `success: false`，权重不动[[16]](https://github.com/sgl-project/sglang/blob/8fabf5e/docs/docs/advanced_features/sglang_for_rl.mdx)。两家的结构基本一样：一个会话包住多次传输，结束时做一次后处理。
 
@@ -373,7 +373,7 @@ MODEL_PROFILE=dense TP=2 bash cluster.sh k8s-yaml
 
 ## 12.2 源码阅读顺序
 
-[core_client.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core_client.py) 1730–1830 行（DPLBAsyncMPClient 的打分）→ [coordinator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/coordinator.py)（快照）→ [api_router.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/rl/online/api_router.py)（RL 端点）→ [core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 938–972、1019–1060、2238–2290 行（清缓存、sleep、pause）。文档读 DP 部署、sleep mode、async RL 和 weight transfer 四篇[[1]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)[[14]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/features/sleep_mode.md)[[20]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/async_rl.md)[[18]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/README.md)。SGLang 读 `sgl-router/README.md`、`src/policies/cache_aware.rs` 和 SGLang for RL 文档。行号都在 cluster_matrix.md。
+依序阅读：[core_client.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core_client.py) 1730–1830 行（DPLBAsyncMPClient 的打分）；[coordinator.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/coordinator.py)（快照）；[api_router.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/entrypoints/rl/online/api_router.py)（RL 端点）；[core.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/engine/core.py) 938–972、1019–1060、2238–2290 行（清缓存、sleep、pause）。文档读 DP 部署、sleep mode、async RL 和 weight transfer 四篇[[1]](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/)[[14]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/features/sleep_mode.md)[[20]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/async_rl.md)[[18]](https://github.com/vllm-project/vllm/blob/0d6f92a/docs/training/weight_transfer/README.md)。SGLang 读 `sgl-router/README.md`、`src/policies/cache_aware.rs` 和 SGLang for RL 文档。行号都在 cluster_matrix.md。
 
 > 📌 **核对清单**
 > - 知道 vLLM 内置 DP 的打分只看队列和 KV 压力，不看前缀；需要前缀感知时用 external LB 加外部路由，并开 `--kv-events-config`。
@@ -384,7 +384,7 @@ MODEL_PROFILE=dense TP=2 bash cluster.sh k8s-yaml
 > - `VLLM_CACHE_ROOT` 挂 emptyDir 或 PVC，HF 缓存挂 PVC，`/dev/shm` 挂 Memory emptyDir。
 > - sleep level 1 先算主机内存够不够；level 2 唤醒后要 `reload_weights`，前缀缓存要重新预热。
 > - dev 端点（sleep、pause、权重同步）只在内网开 `VLLM_SERVER_DEV_MODE=1`，不暴露给用户。
-> - 权重同步失败后 `/health` 仍是 200，训练端检查每个端点的返回，失败重走 start → update → finish，用 `/weight_info` 核对版本。
+> - 权重同步失败后 `/health` 仍是 200，训练端检查每个端点的返回，失败重走 start、update、finish 流程，用 `/weight_info` 核对版本。
 > - NCCL init 和 update_weights 要后台发；packed 两端各留 2 GiB 显存。
 > - wait 模式的等待由最长 rollout 决定；keep 模式要用 `return_weight_versions` 拿版本段。
 > - 外部 LB 下，pause、resume 和版本号要对每个实例分别设置。

@@ -4,7 +4,7 @@
 >
 > **使用方式**：第 1 章讲各种格式的位宽和 scale。第 2 章算权重省下的显存变成多少 KV。第 3 章讲 quant_method 的三个钩子。第 4 章逐代卡回放 kernel 选择。第 5 章讲 `--linear-backend`。第 6 章讲 TP 切分的对齐。第 7 章讲 KV cache 量化的字节账和 TurboQuant。第 8 章讲 FP8 KV 什么时候真的变快、精度怎么验。第 9 章对照 SGLang 并动手核对。基线：vLLM 主干 0d6f92a，SGLang 主干 8fabf5e。
 >
-> **代码**：[12-quantization](../12-quantization)。sim_quant_mem.py 只依赖标准库，按源码复刻了这些内容：每种格式每参数的字节数，四个模型在 H100 / H200 上的权重与 KV 余量，13 种常用 KV dtype 的每 token 字节（含 TurboQuant 槽位和首尾层保护、DeepSeek 稀疏 MLA 布局），`kernels/linear/__init__.py` 的候选列表与 `is_supported` / `can_implement` 判断（SM75 到 SM120），`--linear-backend` 的过滤与回退，TP 切分后 group / block 的对齐，FP8 KV 的 ITL 直线与盈亏点，以及 SGLang 的参数换算。test_sim_quant_mem.py 有 14 个单测。quant_matrix.md 是源码行号和参数对照表。gpu_quant_eval.sh 按 MODEL_PROFILE=dense/moe 选择双模型基座，默认 TP=2、上下文 8192；它提供格式对照、完整日志、随机压测和 GSM8K 评测入口，硬件容量与当前版本支持须另行核对。文中的字节、token 和盈亏点保留 sim_quant_mem.py 的历史模拟假设，kernel 候选按所标源码版本解释，不能当作双模型 GPU 实测结果。
+> **代码**：[12-quantization](../12-quantization)。sim_quant_mem.py 只依赖标准库，按源码复刻了这些内容：每种格式每参数的字节数，四个模型在 H100 / H200 上的权重与 KV 余量，13 种常用 KV dtype 的每 token 字节（含 TurboQuant 槽位和首尾层保护、DeepSeek 稀疏 MLA 布局），`kernels/linear/__init__.py` 的候选列表与 `is_supported` 及 `can_implement` 判断（SM75 到 SM120），`--linear-backend` 的过滤与回退，TP 切分后 group / block 的对齐，FP8 KV 的 ITL 直线与盈亏点，以及 SGLang 的参数换算。test_sim_quant_mem.py 有 14 个单测。quant_matrix.md 是源码行号和参数对照表。gpu_quant_eval.sh 按 MODEL_PROFILE=dense/moe 选择双模型基座，默认 TP=2、上下文 8192；它提供格式对照、完整日志、随机压测和 GSM8K 评测入口，硬件容量与当前版本支持须另行核对。文中的字节、token 和盈亏点保留 sim_quant_mem.py 的历史模拟假设，kernel 候选按所标源码版本解释，不能当作双模型 GPU 实测结果。
 
 # 导读：先给结论
 
@@ -21,7 +21,7 @@
 3. **vLLM 的量化是线性层上的插件**。每个 `LinearBase` 构造时向 `QuantizationConfig` 要一个 `quant_method`，之后只有三个钩子：`create_weights` 建参数，`process_weights_after_loading` 把 checkpoint 的布局改成 kernel 要的布局，`apply` 前向时调 kernel。模型代码不知道下面是 FP8 还是 INT4。
 4. **kernel 是按候选列表的顺序选出来的**。每种量化有一张有序的候选表，按顺序问 `is_supported()`（硬件、库）和 `can_implement()`（形状、group、激活），第一个通过的胜出。SM90 上 Humming 会被挪到 Marlin 前面。所以同一份 AWQ 权重在 A100 上走 Marlin，在 H100 上走 Machete，N 不是 128 的倍数时又落到 Humming。
 5. **`--linear-backend` 只起过滤作用**。指定的后端在某种线性层上没有 kernel，就打一条 WARNING 回退到 auto，不会启动失败。要知道实际用了哪个，只能看日志里每种线性层第一次选中时打的 “Using X for …”。
-6. **TP 会把量化权重切坏。**`RowParallelLinear` 按 K 切，每卡的 K 必须整除 group_size 或 block_k。Qwen2.5-72B 的 intermediate 29568 在 TP2 起就切不齐，官方量化版补零到 29696；DeepSeek-V3 的 FP8 block 权重到 TP32 就切不齐，超过 16 卡要用 DP + EP。
+6. **TP 会把量化权重切坏**。`RowParallelLinear` 按 K 切，每卡的 K 必须整除 group_size 或 block_k。Qwen2.5-72B 的 intermediate 29568 在 TP2 起就切不齐，官方量化版补零到 29696；DeepSeek-V3 的 FP8 block 权重到 TP32 就切不齐，超过 16 卡要用 DP + EP。
 7. **KV cache 压到 4 bit 能放 3.3 倍以上的 token，但只有 FP8 让注意力本身变快**。vLLM 有 22 种 KV dtype。FP8 把 QK 和 SV 两个矩阵乘也放到 FP8 上算；TurboQuant 只压存储，读出来解压回 BF16 再算，所以吞吐比 BF16 低。TurboQuant 首尾各 2 层保持 BF16，4bit_nc 的整体压缩比只有 2.82x，低于槽位的 3.82x。
 8. **FP8 KV 的速度收益有盈亏点**。FP8 的 ITL 斜率是 BF16 的 54%，截距更高，Llama-3.1-8B 在 H100 上要过 7000 token 才比 BF16 快，在 B200 上是 3623 token。Hopper 上 FP8 注意力曾经因为累加精度把 128k 大海捞针从 91% 打到 13%，两级累加修好后回到 89%。默认 scale 是 1.0，没有校准，日志会打一条 WARNING。
 9. **SGLang 和 vLLM 的参数名已经分叉**。同一个 `--quantization fp8`，vLLM 报错，SGLang 在线量化。SGLang 的 FP8 / FP4 GEMM 后端用 `--fp8-gemm-backend` 和 `--fp4-gemm-backend` 分开指定。KV dtype vLLM 22 个，SGLang 8 个。迁移部署时要逐个参数对照，不能照抄。
@@ -30,7 +30,7 @@
 
 ![4 bit 格式之间只差 scale：每参数 0.516 到 0.5625 字节](assets/12-quantization/fig-01.svg)
 
-## 1.1 decode 为什么吃量化
+## 1.1 decode 阶段对量化的收益
 
 decode 每步每个序列只来一个 token，线性层是 [batch, K] 乘 [K, N]。batch 小时激活只有几 KB，权重有几十 GB，时间几乎全花在把权重从 HBM 搬进 SM 上。H100 SXM 的带宽是 3.35 TB/s，Llama-3.1-70B 在 TP8 下每卡 16.4 GiB 的 BF16 权重，光读一遍就要约 5.3 ms；AWQ 只有 4.6 GiB，约 1.5 ms。MARLIN 论文给出的数字是 4 bit 权重在 batch 16 到 32 时仍能拿到接近 4 倍的加速，到 64 到 128 时逐渐下降[[1]](https://arxiv.org/abs/2408.11743)。batch 再大，矩阵乘变成算力瓶颈，权重字节就不重要了，这时候能不能用低精度 Tensor Core（FP8、FP4）才决定速度。
 
@@ -128,7 +128,7 @@ Qwen3-235B 在 H200 上，BF16 TP4 每卡只剩 10.1 GiB，225,076 个 token；F
 
 DeepSeek-V3 是 MoE 模型里最典型的例子。BF16 在 8×H200 上根本放不下，每卡缺 38.3 GiB；官方发布的就是 FP8 block 权重，每卡 79.3 GiB，KV 616,387 个 token。换成 NVFP4，每卡权重 44.9 GiB，KV 1,142,395 个 token，多 85%。NVIDIA 发布 NVFP4 版 DeepSeek-R1 的出发点就是这个：同样的机器能并发更多长序列[[8]](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/)。
 
-## 2.3 省下的显存不一定换成速度
+## 2.3 省下的显存未必换成速度
 
 容量涨了，速度未必跟着涨。W4A16 在大 batch 下要在寄存器里解压，解压开销会吃掉带宽收益，MARLIN 论文测到 batch 64 到 128 时加速比逐渐下降[[1]](https://arxiv.org/abs/2408.11743)。Machete 博客给出的端到端数字是 4 bit Llama-3.1-70B 单卡 H100，高请求率下输入吞吐几何平均提升 29%、输出 32%，405B 四卡提升 42%[[9]](https://neuralmagic.com/blog/introducing-machete-a-mixed-input-gemm-kernel-optimized-for-nvidia-hopper-gpus/)，比权重字节的 4 倍小得多。所以选格式先问瓶颈：显存放不下或 KV 不够，任何 4 bit 都能救；要的是大 batch 的吞吐，看卡上有没有对应的低精度 Tensor Core，Hopper 上是 FP8，Blackwell 上是 FP8 和 FP4。
 
@@ -493,7 +493,7 @@ vLLM 里 scale 只从 checkpoint 读（第 3 章的 `BaseKVCacheMethod`）。没
 
 ![同一个 --quantization fp8：vLLM 报错，SGLang 在线量化](assets/12-quantization/fig-09.svg)
 
-## 9.1 同一份 checkpoint 两边怎么起
+## 9.1 同一份 checkpoint 在两边引擎的启动参数
 
 ```text
 == 同一份 checkpoint 两边怎么起
@@ -521,7 +521,7 @@ vLLM 里 scale 只从 checkpoint 读（第 3 章的 `BaseKVCacheMethod`）。没
   vLLM 22 个（config/cache.py:44）；SGLang 8 个（srt/arg_groups/fields/model.py:197）
 ```
 
-最容易踩的是 `--quantization fp8`。SGLang 的 fp8 对 BF16 权重仍然在线量化，vLLM 已经拆成 `fp8_per_tensor` / `fp8_per_block` / `fp8_per_channel`，fp8 只读 FP8 checkpoint。从 SGLang 迁过来的启动脚本，在 vLLM 上会直接启动失败。反过来，SGLang 的 `_verify_quantization`（model_config.py 2018 行）在命令行的方法和 checkpoint 不兼容时报错[[19]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/configs/model_config.py)；AWQ / GPTQ 在 SGLang 要显式写 `awq_marlin` / `gptq_marlin` 才走优化路径，vLLM 里这些名字都映射到同一个配置类，kernel 另外选。
+最容易踩的是 `--quantization fp8`。SGLang 的 fp8 对 BF16 权重仍然在线量化，vLLM 已经拆成 `fp8_per_tensor` / `fp8_per_block` / `fp8_per_channel`，fp8 只读 FP8 checkpoint。从 SGLang 迁过来的启动脚本，在 vLLM 上会直接启动失败。反过来，SGLang 的 `_verify_quantization`（model_config.py 2018 行）在命令行的方法和 checkpoint 不兼容时报错[[19]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/configs/model_config.py)；AWQ / GPTQ 在 SGLang 要显式写 `awq_marlin` 或 `gptq_marlin` 才走优化路径，vLLM 里这些名字都映射到同一个配置类，kernel 另外选。
 
 指定 GEMM 后端的方式也不同。SGLang 按格式分开：`--fp8-gemm-backend` 和 `--fp4-gemm-backend`（exec\_.py 276、285 行）[[20]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/exec_.py)，fp4 的 auto 在 sm100 选 flashinfer_cutedsl、sm80 到 sm90 选 marlin、其他选 flashinfer_cutlass。vLLM 是一个 `--linear-backend` 加按量化 key 覆盖的字典。FP8 block 的 auto 顺序两边不同：SGLang 是 DeepGEMM、Blackwell FlashInfer、sm120 CUTLASS、aiter、npu、xpu、Triton（fp8_utils.py 1108–1207 行）[[21]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/layers/quantization/fp8_utils.py)，没有 Humming 和 Marlin 这一档。
 
@@ -585,7 +585,7 @@ MODEL_PROFILE=dense OUT=results/dense/bf16-gsm8k-01 bash gpu_quant_eval.sh gsm8k
 
 ## 9.5 读源码的顺序
 
-config/model.py 1390、1437 → model_executor/layers/quantization/\_\_init\_\_.py 15、52、61、112 → config/quantization.py 195–241 → layers/quantization/base_config.py 23、44、53、80、109、142、203、295 → layers/linear.py 290–296、420 → layers/quantization/fp8.py 92、106–111、177–202、240 → model_loader/utils.py 139–186 → kernels/linear/\_\_init\_\_.py 256、286、393、410、446–640、648、746、887、1046、1191 → quantization/utils/humming/priority.py 11–49 → kernels/linear/mixed_precision/marlin.py 58–67 → quantization/utils/machete_utils.py 37 → quantization/utils/fp8_utils.py 1296、1347 → config/vllm.py 945 → config/cache.py 44、282 → v1/kv_cache_interface.py 40–138 → layers/quantization/kv_cache.py 45、110–162 → layers/quantization/turboquant/config.py 20、129–215 → v1/attention/backends/flash_attn.py 290、flashinfer.py 573、triton_attn.py 326、mla/flashmla_sparse.py 79、112。SGLang 读 srt/configs/model_config.py 2018、arg_groups/fields/exec\_.py 276–285、arg_groups/fields/model.py 197、layers/quantization/fp8_utils.py 1108–1207。quant_matrix.md 里有逐行对照。
+按顺序依次读 config/model.py 1390、1437，model_executor/layers/quantization/\_\_init\_\_.py 15、52、61、112，config/quantization.py 195–241，layers/quantization/base_config.py 23、44、53、80、109、142、203、295，layers/linear.py 290–296、420，layers/quantization/fp8.py 92、106–111、177–202、240，model_loader/utils.py 139–186，kernels/linear/\_\_init\_\_.py 256、286、393、410、446–640、648、746、887、1046、1191，quantization/utils/humming/priority.py 11–49，kernels/linear/mixed_precision/marlin.py 58–67，quantization/utils/machete_utils.py 37，quantization/utils/fp8_utils.py 1296、1347，config/vllm.py 945，config/cache.py 44、282，v1/kv_cache_interface.py 40–138，layers/quantization/kv_cache.py 45、110–162，layers/quantization/turboquant/config.py 20、129–215，以及 v1/attention/backends/flash_attn.py 290、flashinfer.py 573、triton_attn.py 326、mla/flashmla_sparse.py 79、112。SGLang 读 srt/configs/model_config.py 2018、arg_groups/fields/exec\_.py 276–285、arg_groups/fields/model.py 197、layers/quantization/fp8_utils.py 1108–1207。quant_matrix.md 里有逐行对照。
 
 > 📌 **核对清单**
 > - 能算出 FP8 per-tensor、FP8 block、GPTQ、AWQ、MXFP4、NVFP4 每参数几字节，说出差别来自哪里。

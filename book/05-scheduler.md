@@ -12,7 +12,7 @@
 
 双模型都要在调度前同时满足 token 预算、序列槽位和状态资源条件。KV 增长随上下文变化，GDN 常驻状态按活跃序列与副本计；仅用空闲 KV token 推并发会漏掉状态占用。
 
-抢占恢复实验分别检查重算、状态恢复和最终输出一致性。MoE 的路由开销及专家负载会改变单步耗时，但 active parameters 不能替代驻留显存预算。原 CPU 调度器用于解释队列与预算，不代表已复刻混合状态分配。
+抢占恢复实验分别检查重算、状态恢复和最终输出一致性。MoE 的路由开销及专家负载会改变单步耗时，但 active parameters 不能替代驻留显存预算。原 CPU 调度器仅用于解释队列与预算，尚未复刻混合状态分配。
 
 双模型结构以固定版本配置核对[[Qwen3.8-27B config.json]](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)[[Qwen3.5-35B-A3B config.json]](https://huggingface.co/Qwen/Qwen3.5-35B-A3B/blob/59d61f3ce65a6d9863b86d2e96597125219dc754/config.json)。
 
@@ -21,7 +21,7 @@
 3. **准入是乐观的**。新请求只要整条 prompt 放得下就收（`scheduler_reserve_full_isl=True`），不为它以后要生成的 token 留位置，`watermark` 默认也是 0。KV 一直顶到 100%，decode 要新块而块池空了，才从 running 队尾抢一条。
 4. **抢占只有重算，没有 swap**。被抢的请求释放全部块、`num_computed_tokens` 清零、插回 waiting 队首；恢复时重新 prefill「prompt + 已生成的输出」。只要这一步抢过人，waiting 循环整轮跳过，不收任何新请求。
 5. **SGLang 是保守准入**。PrefillAdder 收新请求前，先从剩余 KV 里扣掉每条 running 请求未来还要写的量：min(max_new − 已生成, 4096) × new_token_ratio，扣完放不下就不收。代价是 KV 用不满，好处是几乎不 retract。在同一个 H100 负载上，vLLM 抢占 182 次、重算 346k token，SGLang retract 0 次，两边总耗时都是 116.0 s（模拟）。
-6. **能调的就是那几个余量。**`--watermark 0.01` 把抢占从 182 压到 18，模拟耗时从 116.0 s 降到 109.1 s；`--max-num-seqs 128` 直接到 0 次。线上先看 `vllm:num_preemptions` 计数器，它持续增长，就说明这几个余量需要调。
+6. **能调的就是那几个余量**。`--watermark 0.01` 把抢占从 182 压到 18，模拟耗时从 116.0 s 降到 109.1 s；`--max-num-seqs 128` 直接到 0 次。线上先看 `vllm:num_preemptions` 计数器，它持续增长，就说明这几个余量需要调。
 
 # 第 1 章 一个公式：调度器里没有 prefill 阶段
 
@@ -66,7 +66,7 @@ step  本步调度（请求:token 数）                             run wait   
 
 > 💡 **“prefill 请求”这个说法在 V1 的代码里要小心用**：调度器不区分，但别处还是会区分。比如异步调度要判断 `is_prefill_chunk`（这一段算完还不到 prompt 末尾，不产出 token），指标里 prefill 时间是从第一次被调度到产出第一个 token。读代码时，看到“prefill”先确认它指的是“这一步的差值大于 1”还是“还没产出第一个 token”。
 
-# 第 2 章 token 预算：一步装多少，长 prompt 怎么切
+# 第 2 章 token 预算：单步容量与长 prompt 切分
 
 ![2048 的预算先给 running，剩下的才轮到长 prompt；加 threshold 后 R2 每步只拿 512](assets/05-scheduler/fig-02.svg)
 
@@ -153,7 +153,7 @@ while req_index < len(self.running) and token_budget > 0:
 
 **抢占是在给自己分配失败时发生的**。轮到某条 running 请求、它需要一个新块、块池里又没有了，才去抢。KV 用量超过某个阈值并不会触发踢人。FCFS 下抢的是 `running[-1]`，也就是最后进入 running 的那条。如果被抢的正好是自己（自己就是队尾），978 行 break：自己也排不了，这一步到此为止。
 
-**FCFS 下一旦分配失败就 break**。982–994 行：`new_blocks is None` 时，FCFS 直接跳出 running 循环，后面的 running 请求本步都不排。这时候块池已经空了，后面的请求再试也只会接着触发抢占。PRIORITY 模式下如果被抢的是自己，就 continue 去看下一条，因为 PRIORITY 的受害者不一定在队尾。
+**FCFS 下一旦分配失败就 break**。982–994 行：`new_blocks is None` 时，FCFS 直接跳出 running 循环，后面的 running 请求本步都不排。这时候块池已经空了，后面的请求再试也只会接着触发抢占。PRIORITY 模式下如果被抢的是自己，就 continue 去看下一条，因为 PRIORITY 选出的受害者未必位于队尾。
 
 **PRIORITY 模式会退还预算**。受害者是按 `(priority, arrival_time)` 取最大值选出来的，可能排在当前请求前面、本步已经分到了 token。950–968 行把它的 token 预算、已分配的块、encoder 预算都退回来，从 `scheduled_running_reqs` 里删掉。priority 数值越大越先被抢，这和 SGLang 的 `--schedule-low-priority-values-first` 一类开关的方向要对清楚。
 
@@ -204,7 +204,7 @@ if new_blocks is None:
 |-|-|-|
 | running 条数达到 `max_num_seqs` | scheduler.py:1073 | break |
 | 关掉 chunked prefill 且整条 prompt 超预算 | scheduler.py:1337-1344 | break |
-| 整条序列 + 水位 大于 空闲块 | kv_cache_manager.py:530-547 | allocate_slots 返回 None → break |
+| 整条序列 + 水位 大于 空闲块 | kv_cache_manager.py:530-547 | allocate_slots 返回 None，随后 break |
 | 本步发生过抢占 | scheduler.py:1050 | 整个 waiting 循环跳过 |
 
 FCFS 下队首放不下就 break，后面的短请求也不会被跳过去先收。这避免了长请求饿死，代价是一条大请求能堵住队列。preempt 场景里能看得很清楚：30–200 步之间 wait 列只增不减，被抢的请求排在队首，它释放的块随即被其余请求的 decode 陆续用掉，它的整条序列始终放不下，后面的请求也跟着等，直到 R0–R2 完成。
@@ -261,11 +261,11 @@ def _preempt_request(self, request, timestamp):
     self.reset_preempted_req_ids.add(request.request_id)   # 告诉 worker 丢掉这条请求的持久 batch 状态
 ```
 
-状态定义在 [request.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/request.py) 384–407 行。WAITING 之外还有三个 WAITING_FOR\_\*（等语法编译、等远端 KV、等流式输入），RUNNING，PREEMPTED，然后是六个 FINISHED\_\*。`is_finished` 的判断是 `status > PREEMPTED`，所以枚举的顺序本身就是语义。PREEMPTED 的请求和新请求在同一个 waiting 队列里，靠插在队首拿到优先权；PRIORITY 模式下 waiting 是一个堆，位置由 `(priority, arrival_time)` 决定，被抢的请求不一定排第一。
+状态定义在 [request.py](https://github.com/vllm-project/vllm/blob/0d6f92a/vllm/v1/request.py) 384–407 行。WAITING 之外还有三个 WAITING_FOR\_\*（等语法编译、等远端 KV、等流式输入），RUNNING，PREEMPTED，然后是六个 FINISHED\_\*。`is_finished` 的判断是 `status > PREEMPTED`，所以枚举的顺序本身就是语义。PREEMPTED 的请求和新请求在同一个 waiting 队列里，靠插在队首拿到优先权；PRIORITY 模式下 waiting 是一个堆，位置由 `(priority, arrival_time)` 决定，被抢的请求未必排在队首。
 
 “块回 BlockPool”这一步在开着前缀缓存时有个重要的副作用：块被放回空闲队列，但它的哈希还在，只要没被别的请求驱逐，恢复时 `get_computed_blocks` 能直接命中。所以线上的“重算”往往没有 sim 里那么贵，sim 没有模拟前缀缓存，算的是上限。VLLM-08 会细讲块哈希和驱逐顺序。
 
-## 5.2 为什么只剩重算
+## 5.2 V1 只保留重算的原因
 
 V0 的抢占有两种模式：RECOMPUTE 和 SWAP。SWAP 把被抢请求的 KV 拷到 CPU 内存，恢复时拷回来，PagedAttention 论文里专门讨论过两者的取舍：块小时 swap 的 PCIe 传输效率低，重算的开销则随序列变长而增加[[7]](https://arxiv.org/abs/2309.06180)。V1 去掉了 SWAP，官方调优文档的说法是 V1 架构下重算的开销更低[[8]](https://docs.vllm.ai/en/latest/configuration/optimization/)。原因有三：chunked prefill 让重算可以和 decode 混在一批里，不会单独占一步。前缀缓存让重算经常能命中一部分。swap 要在调度器里维护 CPU 块表和换入换出的时机，复杂度不小。需要 CPU 内存层的场景，交给 KV connector 和 offload（VLLM-14）。
 
@@ -312,7 +312,7 @@ new_token_ratio 不是常数。每跑一步没有 retract 的 decode，它就衰
 | 踢谁 | FCFS：running[-1]；PRIORITY：max(priority, arrival_time) | 按 `(len(output_ids), −len(origin_input_ids))` 排序后从尾部弹：生成得最少的先踢，同样少时 prompt 最长的先踢；至少留 1 条 |
 | 踢完放哪 | waiting 队首（appendleft） | waiting 队尾（`_add_request_to_queue(req, is_retracted=True)`，3540 行） |
 | 之后 | 本步不收新请求 | 重设 new_token_ratio，下一轮 PrefillAdder 更保守 |
-| 日志 / 指标 | `Preemptions: N`，`vllm:num_preemptions` | `KV cache pool is full. Retract requests. #retracted_reqs: …, #new_token_ratio: a -> b`（4591 行） |
+| 日志与指标 | `Preemptions: N`，`vllm:num_preemptions` | `KV cache pool is full. Retract requests. #retracted_reqs: …, #new_token_ratio: a -> b`（4591 行） |
 
 放回队首还是队尾，决定了被踢的请求要等多久。sim 里 SGLang 在 161 步 retract 了 R3，它排到了 R4–R7 后面，404 步才重新开始，最后在 446 步完成；vLLM 被抢的请求都在队首，一有空间就先回来。
 
@@ -320,7 +320,7 @@ new_token_ratio 不是常数。每跑一步没有 retract 的 decode，它就衰
 
 在这个极端的小 KV 场景里，SGLang 只 retract 了 1 次、重算 256 个 token，前向总量 2,648，比 vLLM 的 3,601 少得多；但它同一时刻只敢跑 4 条，总步数 603，比 vLLM 的 406 多一半，吞吐 433 tok/s 对 640 tok/s。R4–R7 在 waiting 里排了 200 步，TTFT p50 是 1,253 ms，vLLM 是 31 ms。
 
-这是两种准入哲学：vLLM 假设大多数请求不会写满 `max_tokens`，先把 KV 用满，靠抢占兜底；SGLang 假设最坏情况的一部分会发生，先留余量，靠衰减慢慢放开。哪种更好取决于输出长度的分布和 `max_tokens` 设得有多宽：`max_tokens` 远大于实际输出时，SGLang 的预留会严重高估，KV 用不满；实际输出接近上限时，vLLM 会频繁抢占。第 8 章在 H100 的 KV 规模上会看到，KV 一大，两者的吞吐差距就几乎消失了。
+这是两种准入哲学：vLLM 假设大多数请求不会写满 `max_tokens`，先把 KV 用满，不够时再靠抢占回收；SGLang 假设最坏情况的一部分会发生，先留余量，靠衰减慢慢放开。哪种更好取决于输出长度的分布和 `max_tokens` 设得有多宽：`max_tokens` 远大于实际输出时，SGLang 的预留会严重高估，KV 用不满；实际输出接近上限时，vLLM 会频繁抢占。第 8 章在 H100 的 KV 规模上会看到，KV 一大，两者的吞吐差距就几乎消失了。
 
 还有一处结构差异：SGLang 的 `get_next_batch_to_run`（scheduler.py 3954 行）有新 prefill 就先跑 prefill batch（4053 行注释 “Run prefill first if possible”），没有才跑 decode；decode 请求不会搭 prefill 的车，除非打开 `--enable-mixed-chunk`（默认 False）[[14]](https://github.com/sgl-project/sglang/blob/8fabf5e/python/sglang/srt/arg_groups/fields/schedule.py)。vLLM 每一步都是混合的。所以同样的预算 8192，SGLang 的 prefill 步是纯 prefill，vLLM 的步里先扣掉了 decode。
 
@@ -397,7 +397,7 @@ $ python3 sim_scheduler.py --scenario h100 --compare
 
 > 💡 **TTFT 在这个场景里没有参考意义**：600 条同时到达，KV 只够 150 多条并发，TTFT p50 四五十秒全是排队。真实压测要用 `--request-rate` 控制到达速率（VLLM-03），在 KV 能承受的负载下比较抢占对 TTFT 和 ITL 尾部的影响。抢占对用户的伤害主要体现在被抢那条请求的 ITL 上：它在 waiting 里等的时间，全部计入它下一个 token 的间隔。
 
-# 第 9 章：调度器是怎么一步步变成这样的
+# 第 9 章：调度器的演进路径
 
 ![从 Orca 到 V1：调度单位从“请求”变成“迭代”，再变成“token”](assets/05-scheduler/fig-09.svg)
 
@@ -451,7 +451,7 @@ curl -fsS http://127.0.0.1:8000/metrics
 
 ## 10.3 读源码的顺序
 
-建议按这个顺序读：scheduler.py 699–722（入口和预算）→ 795–1004（running 循环）→ 1050–1452（waiting 循环）→ 1799–1843（抢占）→ 1845 起的 `_update_after_schedule` → 2260 起的 `update_from_output`。然后 kv_cache_manager.py 379 起的 `allocate_slots`。最后 async_scheduler.py。SGLang 那边读 schedule_policy.py 的 `PrefillAdder` 和 schedule_batch.py 的 `retract_decode`，两个函数加起来不到 400 行。
+建议按这个顺序读：先看 scheduler.py 699–722（入口和预算），再依次看 795–1004（running 循环）、1050–1452（waiting 循环）、1799–1843（抢占）、1845 起的 `_update_after_schedule` 以及 2260 起的 `update_from_output`。然后 kv_cache_manager.py 379 起的 `allocate_slots`。最后 async_scheduler.py。SGLang 那边读 schedule_policy.py 的 `PrefillAdder` 和 schedule_batch.py 的 `retract_decode`，两个函数加起来不到 400 行。
 
 > 📌 **核对清单**
 > - 能写出 `num_new_tokens` 的公式，说清 decode、chunked prefill、前缀命中、抢占恢复时它分别等于多少。
