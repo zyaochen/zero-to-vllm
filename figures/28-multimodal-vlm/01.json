@@ -1,0 +1,129 @@
+{
+  "type": "graph",
+  "title": "多模态请求先过 ViT 编码，再进 LLM 主干算 KV",
+  "subtitle": "vLLM V1 将视觉预处理留在 API Server，ViT 与 LLM 共享 GPU 步进预算",
+  "source": "来源：vLLM V1 多模态输入管线源码整理",
+  "stages": [
+    {
+      "name": "API Server (CPU)",
+      "nodes": [
+        {
+          "id": "proc",
+          "title": "多模态预处理器",
+          "sub": "图像解码与 smart resize",
+          "tone": "base"
+        },
+        {
+          "id": "hash",
+          "title": "内容哈希器",
+          "sub": "按像素内容算 SHA-256",
+          "tone": "main"
+        }
+      ]
+    },
+    {
+      "name": "EngineCore (调度)",
+      "nodes": [
+        {
+          "id": "ecache",
+          "title": "编码器缓存",
+          "sub": "按哈希查 LRU 视觉嵌入",
+          "tone": "good"
+        },
+        {
+          "id": "sched",
+          "title": "V1 Scheduler",
+          "sub": "分配编码与 token 预算",
+          "tone": "main",
+          "emph": true
+        }
+      ]
+    },
+    {
+      "name": "GPU Worker (编码)",
+      "nodes": [
+        {
+          "id": "vit",
+          "title": "ViT 视觉编码器",
+          "sub": "仅对未命中图像算前向",
+          "tone": "contrast"
+        },
+        {
+          "id": "merge",
+          "title": "Patch Merger 投影",
+          "sub": "2x2 合并并写入缓存",
+          "tone": "base"
+        }
+      ]
+    },
+    {
+      "name": "GPU Worker (主干)",
+      "nodes": [
+        {
+          "id": "prefill",
+          "title": "LLM Chunked Prefill",
+          "sub": "视觉嵌入替换占位符",
+          "tone": "main"
+        },
+        {
+          "id": "kv",
+          "title": "Paged KV Cache",
+          "sub": "混入 mm_hash 链式复用",
+          "tone": "good"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "proc",
+      "to": "hash",
+      "label": "像素张量"
+    },
+    {
+      "from": "hash",
+      "to": "ecache",
+      "label": "mm_hash"
+    },
+    {
+      "from": "hash",
+      "to": "sched",
+      "label": "FeatureSpec"
+    },
+    {
+      "from": "ecache",
+      "to": "sched",
+      "label": "命中状态"
+    },
+    {
+      "from": "sched",
+      "to": "vit",
+      "label": "未命中图像",
+      "tone": "contrast",
+      "weight": "heavy"
+    },
+    {
+      "from": "vit",
+      "to": "merge",
+      "label": "原始 patch"
+    },
+    {
+      "from": "merge",
+      "to": "prefill",
+      "label": "mm_embeds",
+      "tone": "main",
+      "weight": "heavy"
+    },
+    {
+      "from": "sched",
+      "to": "prefill",
+      "label": "命中直入",
+      "dashed": true
+    },
+    {
+      "from": "prefill",
+      "to": "kv",
+      "label": "写 KV"
+    }
+  ]
+}

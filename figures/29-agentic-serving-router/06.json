@@ -1,0 +1,53 @@
+{
+  "type": "timeline",
+  "title": "分级优先配老化把交互 SLO 达标率从 25% 提到 83%",
+  "subtitle": "单预填充池混合 120 条请求（30% 交互 + 30% 规划 + 40% 批量评测）的队列调度对比",
+  "source": "来源：sim_agent_router.py --scenario slo 实算（老化步长 900 ms）",
+  "axis": {"min": 0, "max": 3000, "ticks": [0, 500, 1000, 1500, 2000, 2500, 3000], "unit": "ms"},
+  "legend": [
+    {"label": "交互首轮 P99", "tone": "good"},
+    {"label": "后台规划 P99", "tone": "main"},
+    {"label": "批量评测 P99（防饥饿受控）", "tone": "contrast"}
+  ],
+  "markers": [
+    {"at": 500, "label": "交互 SLO 目标 500 ms", "tone": "risk"}
+  ],
+  "lanes": [
+    {
+      "label": "FIFO 交互首轮 (25%达标)",
+      "spans": [
+        {"start": 0, "end": 2252, "text": "P99 = 2,252.4 ms（被批量任务阻塞）", "tone": "risk", "emph": true}
+      ]
+    },
+    {
+      "label": "优先+老化 交互 (83%达标)",
+      "spans": [
+        {"start": 0, "end": 868, "text": "P99 = 867.6 ms (-61%)", "tone": "good", "emph": true}
+      ]
+    },
+    {
+      "label": "FIFO 后台规划",
+      "spans": [
+        {"start": 0, "end": 2305, "text": "P99 = 2,305.4 ms", "tone": "base"}
+      ]
+    },
+    {
+      "label": "优先+老化 后台规划",
+      "spans": [
+        {"start": 0, "end": 1785, "text": "P99 = 1,785.4 ms (-23%)", "tone": "main"}
+      ]
+    },
+    {
+      "label": "FIFO 批量评测",
+      "spans": [
+        {"start": 0, "end": 2471, "text": "P99 = 2,470.5 ms", "tone": "base"}
+      ]
+    },
+    {
+      "label": "优先+老化 批量评测",
+      "spans": [
+        {"start": 0, "end": 2813, "text": "P99 = 2,813.4 ms（最大等待 2,683 ms 无饥饿）", "tone": "contrast"}
+      ]
+    }
+  ]
+}

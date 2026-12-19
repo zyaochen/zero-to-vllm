@@ -1,0 +1,35 @@
+{
+  "type": "timeline",
+  "title": "单张图像不可跨块截断，预算余量不足须整张推迟",
+  "subtitle": "6 图问答（每图 1,225 token + 文本 512）在 max_num_batched_tokens=4096 下的三步排布",
+  "source": "来源：vLLM V1 Scheduler 图像原子边界规则与 sim_vlm_budget.py 模拟",
+  "axis": {"min": 0, "max": 12, "ticks": [0, 4, 8, 12], "unit": "k tok"},
+  "legend": [
+    {"label": "文本 token", "tone": "base"},
+    {"label": "整图纳入当前步", "tone": "main"},
+    {"label": "余量不足空置与推迟", "tone": "risk", "style": "dashed"}
+  ],
+  "markers": [
+    {"at": 4, "label": "Step 1 边界 (4096)", "tone": "contrast"},
+    {"at": 8, "label": "Step 2 边界 (8192)", "tone": "contrast"}
+  ],
+  "lanes": [
+    {
+      "label": "ViT 编码预算",
+      "spans": [
+        {"start": 0, "end": 3.6, "text": "编码 图1+图2+图3", "tone": "good"},
+        {"start": 4, "end": 7.6, "text": "编码 图4+图5+图6", "tone": "good"}
+      ]
+    },
+    {
+      "label": "LLM Prefill 步进",
+      "spans": [
+        {"start": 0, "end": 0.5, "text": "文本", "tone": "base"},
+        {"start": 0.5, "end": 2.96, "text": "图1 + 图2 (2450)", "tone": "main"},
+        {"start": 2.96, "end": 4.0, "text": "余1134<1225推迟", "tone": "risk", "dashed": true, "emph": true},
+        {"start": 4.0, "end": 7.68, "text": "图3 + 图4 + 图5 (3675)", "tone": "main"},
+        {"start": 8.0, "end": 9.23, "text": "图6 (1225)", "tone": "main"}
+      ]
+    }
+  ]
+}

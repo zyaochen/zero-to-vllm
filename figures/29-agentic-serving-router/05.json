@@ -1,0 +1,50 @@
+{
+  "type": "compare",
+  "title": "子 Agent 扇出风暴下纯前缀路由会打穿单实例",
+  "subtitle": "1 父请求加 24 并发子分支（共享 16k 前缀）与常规 60 会话多轮综合表现对比",
+  "source": "来源：sim_agent_router.py --scenario hotspot 与 --scenario route 实算",
+  "cards": [
+    {
+      "title": "纯前缀路由 Prefix-Only",
+      "subtitle": "仅看最长缓存前缀",
+      "tone": "risk",
+      "icon": "✗",
+      "verdict": "热点雪崩风险",
+      "rows": [
+        ["扇出最大负载比", {"text": "8.00x (24分支挤1机)", "tone": "risk"}],
+        ["扇出风暴 TTFT P99", {"text": "6,569.1 ms", "tone": "risk"}],
+        ["扇出吞吐", "2.33 req/s"],
+        ["60会话稳态命中率", "52.5% (6.3万驱逐)"],
+        ["60会话 TTFT P99", {"text": "87,306.9 ms", "tone": "risk"}]
+      ]
+    },
+    {
+      "title": "复合 EPP (队列上限 2)",
+      "subtitle": "前缀 + 队列 + 显存加权",
+      "tone": "good",
+      "primary": true,
+      "icon": "✓",
+      "verdict": "生产默认推荐",
+      "rows": [
+        ["扇出最大负载比", {"text": "1.60x (自动溢流)", "tone": "good"}],
+        ["扇出风暴 TTFT P99", "1,454.6 ms (-78%)"],
+        ["扇出吞吐", "4.45 req/s"],
+        ["60会话稳态命中率", {"text": "77.0% (0 驱逐)", "tone": "good"}],
+        ["60会话 TTFT P99", {"text": "746.3 ms (最优)", "tone": "good"}]
+      ]
+    },
+    {
+      "title": "最少负载 Least-Loaded",
+      "subtitle": "忽略前缀只看排队",
+      "tone": "contrast",
+      "verdict": "冷风暴略快稳态差",
+      "rows": [
+        ["扇出最大负载比", "1.92x"],
+        ["扇出风暴 TTFT P99", "1,184.6 ms"],
+        ["扇出吞吐", "4.70 req/s"],
+        ["60会话稳态命中率", {"text": "38.8% (3.6万驱逐)", "tone": "risk"}],
+        ["60会话 TTFT P99", "1,224.4 ms"]
+      ]
+    }
+  ]
+}

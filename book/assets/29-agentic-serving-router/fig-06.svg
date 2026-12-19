@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 554" width="1200" height="554">
+<rect x="0" y="0" width="1200" height="554" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">分级优先配老化把交互 SLO 达标率从 25% 提到 83%</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">单预填充池混合 120 条请求（30% 交互 + 30% 规划 + 40% 批量评测）的队列调度对比</text>
+<rect x="40" y="129" width="14" height="14" rx="3" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5"/>
+<text x="62" y="141" font-size="13" fill="#646A73">交互首轮 P99</text>
+<rect x="177.5" y="129" width="14" height="14" rx="3" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5"/>
+<text x="199.5" y="141" font-size="13" fill="#646A73">后台规划 P99</text>
+<rect x="314.9" y="129" width="14" height="14" rx="3" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5"/>
+<text x="336.9" y="141" font-size="13" fill="#646A73">批量评测 P99（防饥饿受控）</text>
+<line x1="384.4" y1="186" x2="384.4" y2="454" stroke="#F54A45" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="384.4" y="180" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">交互 SLO 目标 500 ms</text>
+<text x="229.4" y="214" font-size="14" fill="#1F2329" text-anchor="end">FIFO 交互首轮 (25%达标)</text>
+<rect x="244.4" y="192" width="633" height="34" rx="6" fill="#FEF1F1" stroke="#F54A45" stroke-width="2" data-role="span"/>
+<text x="560.9" y="213.5" font-size="13" fill="#D83931" text-anchor="middle">P99 = 2,252.4 ms（被批量任务阻塞）</text>
+<text x="229.4" y="258" font-size="14" fill="#1F2329" text-anchor="end">优先+老化 交互 (83%达标)</text>
+<rect x="244.4" y="236" width="242.8" height="34" rx="6" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="span"/>
+<text x="365.8" y="257.5" font-size="13" fill="#2EA121" text-anchor="middle">P99 = 867.6 ms (-61%)</text>
+<text x="229.4" y="302" font-size="14" fill="#1F2329" text-anchor="end">FIFO 后台规划</text>
+<rect x="244.4" y="280" width="648" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="568.4" y="301.5" font-size="13" fill="#646A73" text-anchor="middle">P99 = 2,305.4 ms</text>
+<text x="229.4" y="346" font-size="14" fill="#1F2329" text-anchor="end">优先+老化 后台规划</text>
+<rect x="244.4" y="324" width="501.4" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="495.1" y="345.5" font-size="13" fill="#245BDB" text-anchor="middle">P99 = 1,785.4 ms (-23%)</text>
+<text x="229.4" y="390" font-size="14" fill="#1F2329" text-anchor="end">FIFO 批量评测</text>
+<rect x="244.4" y="368" width="694.8" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="591.8" y="389.5" font-size="13" fill="#646A73" text-anchor="middle">P99 = 2,470.5 ms</text>
+<text x="229.4" y="434" font-size="14" fill="#1F2329" text-anchor="end">优先+老化 批量评测</text>
+<rect x="244.4" y="412" width="791.2" height="34" rx="6" fill="#FFF1E0" stroke="#FFBA6B" stroke-width="1.5" data-role="span"/>
+<text x="640" y="433.5" font-size="13" fill="#D46B08" text-anchor="middle">P99 = 2,813.4 ms（最大等待 2,683 ms 无饥饿）</text>
+<polyline points="243.4,464 1107.4,464" fill="none" stroke="#8F959E" stroke-width="1.5"/>
+<polygon points="1107.4,458 1117.4,464 1107.4,470" fill="#8F959E"/>
+<line x1="243.4" y1="460" x2="243.4" y2="464" stroke="#8F959E" stroke-width="1.5"/>
+<text x="243.4" y="484" font-size="12" fill="#646A73" text-anchor="middle">0</text>
+<line x1="384.4" y1="460" x2="384.4" y2="464" stroke="#8F959E" stroke-width="1.5"/>
+<text x="384.4" y="484" font-size="12" fill="#646A73" text-anchor="middle">500</text>
+<line x1="525.4" y1="460" x2="525.4" y2="464" stroke="#8F959E" stroke-width="1.5"/>
+<text x="525.4" y="484" font-size="12" fill="#646A73" text-anchor="middle">1,000</text>
+<line x1="666.4" y1="460" x2="666.4" y2="464" stroke="#8F959E" stroke-width="1.5"/>
+<text x="666.4" y="484" font-size="12" fill="#646A73" text-anchor="middle">1,500</text>
+<line x1="807.4" y1="460" x2="807.4" y2="464" stroke="#8F959E" stroke-width="1.5"/>
+<text x="807.4" y="484" font-size="12" fill="#646A73" text-anchor="middle">2,000</text>
+<line x1="948.4" y1="460" x2="948.4" y2="464" stroke="#8F959E" stroke-width="1.5"/>
+<text x="948.4" y="484" font-size="12" fill="#646A73" text-anchor="middle">2,500</text>
+<line x1="1089.4" y1="460" x2="1089.4" y2="464" stroke="#8F959E" stroke-width="1.5"/>
+<text x="1089.4" y="484" font-size="12" fill="#646A73" text-anchor="middle">3,000</text>
+<text x="1125.4" y="468.5" font-size="12" fill="#646A73">ms</text>
+<text x="40" y="530" font-size="12" fill="#646A73" data-role="source">来源：sim_agent_router.py --scenario slo 实算（老化步长 900 ms）</text>
+</svg>

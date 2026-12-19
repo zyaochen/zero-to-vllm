@@ -1,0 +1,18 @@
+{
+  "type": "bars",
+  "title": "只看文本 token 会把 VLM 动态显存低估 5 到 46 倍",
+  "subtitle": "TP=1 并发场景下文本 KV 估算与真实动态显存总账对照（单位 GiB）",
+  "source": "来源：sim_vlm_budget.py --scenario mem 实算（Qwen3-VL-32B BF16 与 Qwen4-VL NVFP4）",
+  "unit": " GiB",
+  "series": [
+    {"name": "仅文本估算基线", "tone": "base"},
+    {"name": "真实动态显存总计", "tone": "risk"}
+  ],
+  "rows": [
+    {"label": "长视频 120 帧 (c=8, 45.7x)", "values": [0.75, 34.3]},
+    {"label": "高清文档 OCR 2 页 (c=16, 34.6x)", "values": [1.0, 34.63]},
+    {"label": "多图对比问答 6 图 (c=16, 16.4x)", "values": [2.0, 32.74]},
+    {"label": "GUI Agent 4 轮 (c=16, 5.2x)", "values": [4.69, 24.23]},
+    {"label": "Qwen4-NVFP4 OCR (c=16, 2.2x)", "values": [1.95, 4.31]}
+  ]
+}

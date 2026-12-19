@@ -1,0 +1,15 @@
+{
+  "type": "table",
+  "title": "Agentic 流量在读写比、停顿与扇出上异于普通问答",
+  "subtitle": "四个结构性差异决定了多轮 Agent 集群不能直接沿用无状态轮询路由",
+  "source": "来源：sim_agent_router.py 负载画像与 Agentic 推理特征整理",
+  "columns": ["流量维度", "普通单轮问答", "多轮 Agentic 轨迹", "对推理系统的直接冲击"],
+  "highlight_col": 2,
+  "tone": "contrast",
+  "rows": [
+    ["输入与输出比", "2:1 到 5:1", {"text": ">15:1（本模拟 57.6:1）", "tone": "risk", "bold": true}, "Prefill 算力占比暴涨，重复计算代价极高"],
+    ["轮次间停顿", "用户阅读无固定模式", {"text": "工具调用静默 1 到 30 秒", "tone": "contrast", "bold": true}, "显存留存占槽与丢弃重算形成两难"],
+    ["前缀演进形态", "短文本彼此独立", {"text": "6 到 30 轮单调滚雪球", "tone": "main", "bold": true}, "每轮仅增 1k 到 2k，历史前缀高度可复用"],
+    ["并发到达形态", "独立随机到达", {"text": "子 Agent 突发扇出共享前缀", "tone": "risk", "bold": true}, "纯前缀亲和路由容易引发单机热点雪崩"]
+  ]
+}

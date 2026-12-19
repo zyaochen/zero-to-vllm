@@ -1,0 +1,132 @@
+{
+  "type": "graph",
+  "title": "llm-d EPP 融合前缀命中、队列与显存三项打分路由",
+  "subtitle": "Gateway API Inference Extension 在转发前实时汇总 KV 索引与实例负载，防热点过载",
+  "source": "来源：Gateway API Inference Extension 与 llm-d EPP 架构整理",
+  "stages": [
+    {
+      "name": "入口网关",
+      "nodes": [
+        {
+          "id": "gw",
+          "title": "Envoy Gateway",
+          "sub": "解析 OpenAI 请求与会话",
+          "tone": "base"
+        }
+      ]
+    },
+    {
+      "name": "EPP 打分器",
+      "nodes": [
+        {
+          "id": "sp",
+          "title": "前缀命中评分",
+          "sub": "权重 0.50 查最长前缀",
+          "tone": "main"
+        },
+        {
+          "id": "sq",
+          "title": "队列深度评分",
+          "sub": "权重 0.35 + cap=2 限流",
+          "tone": "contrast"
+        },
+        {
+          "id": "sk",
+          "title": "KV 余量评分",
+          "sub": "权重 0.15 + 88% 惩罚",
+          "tone": "risk"
+        }
+      ]
+    },
+    {
+      "name": "决策与状态",
+      "nodes": [
+        {
+          "id": "pick",
+          "title": "EPP Picker",
+          "sub": "加权汇总选最优 Pod",
+          "tone": "good",
+          "emph": true
+        },
+        {
+          "id": "idx",
+          "title": "全局 KV 索引",
+          "sub": "异步订阅块驱逐事件",
+          "tone": "base"
+        }
+      ]
+    },
+    {
+      "name": "vLLM 推理池",
+      "nodes": [
+        {
+          "id": "p1",
+          "title": "热实例 Pod 0..k",
+          "sub": "增量 Prefill 命中 77%",
+          "tone": "good"
+        },
+        {
+          "id": "p2",
+          "title": "温实例 Pod k+1..7",
+          "sub": "队列满时承接溢出",
+          "tone": "main"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "gw",
+      "to": "sp",
+      "label": "前缀块哈希"
+    },
+    {
+      "from": "gw",
+      "to": "sq"
+    },
+    {
+      "from": "gw",
+      "to": "sk"
+    },
+    {
+      "from": "sp",
+      "to": "pick",
+      "tone": "main",
+      "weight": "heavy"
+    },
+    {
+      "from": "sq",
+      "to": "pick",
+      "tone": "contrast"
+    },
+    {
+      "from": "sk",
+      "to": "pick"
+    },
+    {
+      "from": "idx",
+      "to": "sp",
+      "label": "块分布快照",
+      "dashed": true
+    },
+    {
+      "from": "pick",
+      "to": "p1",
+      "label": "亲和",
+      "tone": "good",
+      "weight": "heavy"
+    },
+    {
+      "from": "pick",
+      "to": "p2",
+      "label": "溢流",
+      "dashed": true
+    },
+    {
+      "from": "p1",
+      "to": "idx",
+      "label": "事件上报",
+      "dashed": true
+    }
+  ]
+}
