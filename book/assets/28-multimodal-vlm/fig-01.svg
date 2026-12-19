@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 510" width="1200" height="510">
+<rect x="0" y="0" width="1200" height="510" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">多模态请求先过 ViT 编码，再进 LLM 主干算 KV</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">vLLM V1 将视觉预处理留在 API Server，ViT 与 LLM 共享 GPU 步进预算</text>
+<text x="144" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">API Server (CPU)</text>
+<text x="448" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">EngineCore (调度)</text>
+<text x="752" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">GPU Worker (编码)</text>
+<text x="1056" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">GPU Worker (主干)</text>
+<polyline points="252,402.5 293,402.5 293,259.5 330,259.5" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="330,253.5 340,259.5 330,265.5" fill="#8F959E"/>
+<polyline points="252,402.5 330,402.5" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="330,396.5 340,402.5 330,408.5" fill="#8F959E"/>
+<polyline points="556,402.5 597,402.5 597,259.5 634,259.5" fill="none" stroke="#FF8800" stroke-width="3.5"/>
+<polygon points="634,253.5 644,259.5 634,265.5" fill="#FF8800"/>
+<polyline points="860,402.5 901,402.5 901,259.5 938,259.5" fill="none" stroke="#3370FF" stroke-width="3.5"/>
+<polygon points="938,253.5 948,259.5 938,265.5" fill="#3370FF"/>
+<polyline points="485.4,355 485.4,190 1018.6,190 1018.6,202" fill="none" stroke="#8F959E" stroke-width="2" stroke-dasharray="6 4"/>
+<polygon points="1012.6,202 1018.6,212 1024.6,202" fill="#8F959E"/>
+<polyline points="144,307 144,345" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="138,345 144,355 150,345" fill="#8F959E"/>
+<polyline points="448,307 448,345" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="442,345 448,355 454,345" fill="#8F959E"/>
+<polyline points="752,307 752,345" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="746,345 752,355 758,345" fill="#8F959E"/>
+<polyline points="1056,307 1056,345" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="1050,345 1056,355 1062,345" fill="#8F959E"/>
+<rect x="40" y="216" width="208" height="87" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="node"/>
+<text x="144" y="254.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">多模态预处理器</text>
+<text x="144" y="274.7" font-size="12" fill="#646A73" text-anchor="middle">图像解码与 smart resize</text>
+<rect x="40" y="359" width="208" height="87" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="144" y="397.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">内容哈希器</text>
+<text x="144" y="417.7" font-size="12" fill="#646A73" text-anchor="middle">按像素内容算 SHA-256</text>
+<rect x="344" y="216" width="208" height="87" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="node"/>
+<text x="448" y="254.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">编码器缓存</text>
+<text x="448" y="274.7" font-size="12" fill="#646A73" text-anchor="middle">按哈希查 LRU 视觉嵌入</text>
+<rect x="344" y="359" width="208" height="87" rx="8" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="node"/>
+<text x="448" y="397.9" font-size="14" fill="#245BDB" font-weight="bold" text-anchor="middle">V1 Scheduler</text>
+<text x="448" y="417.7" font-size="12" fill="#646A73" text-anchor="middle">分配编码与 token 预算</text>
+<rect x="648" y="216" width="208" height="87" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="node"/>
+<text x="752" y="254.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">ViT 视觉编码器</text>
+<text x="752" y="274.7" font-size="12" fill="#646A73" text-anchor="middle">仅对未命中图像算前向</text>
+<rect x="648" y="359" width="208" height="87" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="node"/>
+<text x="752" y="397.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">Patch Merger 投影</text>
+<text x="752" y="417.7" font-size="12" fill="#646A73" text-anchor="middle">2x2 合并并写入缓存</text>
+<rect x="952" y="216" width="208" height="87" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="1056" y="243.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">LLM Chunked</text>
+<text x="1056" y="265.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">Prefill</text>
+<text x="1056" y="285.7" font-size="12" fill="#646A73" text-anchor="middle">视觉嵌入替换占位符</text>
+<rect x="952" y="359" width="208" height="87" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="node"/>
+<text x="1056" y="397.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">Paged KV Cache</text>
+<text x="1056" y="417.7" font-size="12" fill="#646A73" text-anchor="middle">混入 mm_hash 链式复用</text>
+<text x="152" y="330" font-size="12" fill="#646A73">像素张量</text>
+<text x="301" y="335" font-size="12" fill="#646A73">mm_hash</text>
+<text x="291" y="420.5" font-size="12" fill="#646A73" text-anchor="middle">FeatureSpec</text>
+<text x="440" y="330" font-size="12" fill="#646A73" text-anchor="end">命中状态</text>
+<text x="605" y="335" font-size="12" fill="#D46B08" font-weight="bold">未命中图像</text>
+<text x="760" y="330" font-size="12" fill="#646A73">原始 patch</text>
+<text x="909" y="335" font-size="12" fill="#245BDB" font-weight="bold">mm_embeds</text>
+<text x="752" y="181" font-size="12" fill="#646A73" text-anchor="middle">命中直入</text>
+<text x="1064" y="330" font-size="12" fill="#646A73">写 KV</text>
+<text x="40" y="486" font-size="12" fill="#646A73" data-role="source">来源：vLLM V1 多模态输入管线源码整理</text>
+</svg>

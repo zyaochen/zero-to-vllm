@@ -508,4 +508,4 @@ URL=http://127.0.0.1:8000 ./bench.sh
 
 ---
 
-[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-vllm/blob/main/colab/27-qwen4-35b-a3b-deploy.ipynb) · 上一章：[VLLM-26｜专题｜Embedding 与 Rerank 服务：只有 prefill 的引擎怎么配](./26-embedding-rerank.md) · [目录](./README.md)
+[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-vllm/blob/main/colab/27-qwen4-35b-a3b-deploy.ipynb) · 上一章：[VLLM-26｜专题｜Embedding 与 Rerank 服务：只有 prefill 的引擎怎么配](./26-embedding-rerank.md) · 下一章：[VLLM-28｜专题｜多模态 VLM 推理：ViT 编码流水线、图像前缀哈希与显存账本](./28-multimodal-vlm.md) · [目录](./README.md)

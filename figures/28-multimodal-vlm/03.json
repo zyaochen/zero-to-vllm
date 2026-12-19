@@ -1,0 +1,16 @@
+{
+  "type": "table",
+  "title": "动态分辨率与时序合并决定单请求视觉 token 账",
+  "subtitle": "smart resize 对齐 factor=patch×merge，高清文档与长视频迅速放大输入长度",
+  "source": "来源：sim_vlm_budget.py --scenario tokens 实算",
+  "columns": ["输入类型", "模型配置", "缩放尺寸", "原始 Patch", "视觉 Token"],
+  "highlight_row": 4,
+  "tone": "risk",
+  "rows": [
+    ["缩略图 512x512", "Qwen3-VL-32B", "504x504", "1,296", "324"],
+    ["方图 1024x1024", "Qwen3-VL-32B", "980x980", "4,900", "1,225"],
+    ["GUI 截屏 1280x720", "Qwen3-VL-32B", "728x1288", "4,784", "1,196"],
+    ["A4 300dpi 文档", "Qwen3-VL HD OCR", "2128x1484", "16,112", {"text": "4,028", "tone": "contrast", "bold": true}],
+    ["120 秒 1fps 视频", "Qwen3-VL (60时序组)", "448x448x120", "122,880", {"text": "15,360", "tone": "risk", "bold": true}]
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "type": "bars",
+  "title": "复合 EPP 路由把 8 实例集群 TTFT P99 压到 746 毫秒",
+  "subtitle": "60 条多轮 Agent 会话（360 请求）下四种路由策略 TTFT P99 对照（对数坐标，单位 ms）",
+  "source": "来源：sim_agent_router.py --scenario route 实算（8 实例，每实例 131k KV 池）",
+  "unit": " ms",
+  "log": true,
+  "sort": "asc",
+  "rows": [
+    {"label": "Composite-EPP (命中 77.0%, 0 驱逐)", "value": 746.3, "tone": "good", "note": "较轮询降 59%"},
+    {"label": "Least-Loaded (命中 38.8%, 3.6万驱逐)", "value": 1224.4, "tone": "main"},
+    {"label": "Round-Robin (命中 38.2%, 3.7万驱逐)", "value": 1810.8, "tone": "contrast"},
+    {"label": "Prefix-Only (命中 52.5%, 5.33x 热点)", "value": 87306.9, "tone": "risk", "note": "共享系统提示打穿单机"}
+  ]
+}

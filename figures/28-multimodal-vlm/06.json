@@ -1,0 +1,35 @@
+{
+  "type": "flow",
+  "title": "内容哈希把不同 URL 的同图映射为同一前缀块",
+  "subtitle": "vLLM V1 跨 URL 复用视觉嵌入与 LLM KV 块的五步链路",
+  "source": "来源：vLLM MultiModalHasher 与 BlockHash 前缀缓存实现整理",
+  "numbered": true,
+  "steps": [
+    {
+      "title": "解码像素字节",
+      "lines": ["忽略 URL 与临时签名", "提取标准化图像张量"],
+      "tone": "base"
+    },
+    {
+      "title": "算 SHA-256 哈希",
+      "lines": ["MultiModalHasher", "按模态与字节生成 mm_hash"],
+      "tone": "main"
+    },
+    {
+      "title": "登记占位区间",
+      "lines": ["MultiModalFeatureSpec", "记录起止偏移与长度"],
+      "tone": "base"
+    },
+    {
+      "title": "混入 KV 块哈希",
+      "lines": ["extra_keys 注入 mm_hash", "16 token 满块链式计算"],
+      "tone": "main",
+      "emph": true
+    },
+    {
+      "title": "跳过编码与预填充",
+      "lines": ["GUI Agent 命中 60%", "直接进入增量 Prefill"],
+      "tone": "good"
+    }
+  ]
+}

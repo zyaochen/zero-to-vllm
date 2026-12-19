@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">Agentic 流量在读写比、停顿与扇出上异于普通问答</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">四个结构性差异决定了多轮 Agent 集群不能直接沿用无状态轮询路由</text>
+<rect x="40" y="134.4" width="1120" height="212" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1" data-role="table"/>
+<rect x="41" y="135.4" width="1118" height="43" rx="11" fill="#F5F6F7"/>
+<rect x="41" y="166.4" width="1118" height="12" fill="#F5F6F7"/>
+<rect x="460.9" y="135.4" width="298.2" height="210" fill="#FFF5EB"/>
+<rect x="460.9" y="135.4" width="298.2" height="43" fill="#FFF1E0"/>
+<line x1="40" y1="178.4" x2="1160" y2="178.4" stroke="#DEE0E3" stroke-width="1"/>
+<line x1="41" y1="220.4" x2="1159" y2="220.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="262.4" x2="1159" y2="262.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="41" y1="304.4" x2="1159" y2="304.4" stroke="#EFF0F1" stroke-width="1"/>
+<line x1="460.9" y1="135.4" x2="460.9" y2="345.4" stroke="#FFBA6B" stroke-width="1"/>
+<line x1="759.2" y1="135.4" x2="759.2" y2="345.4" stroke="#FFBA6B" stroke-width="1"/>
+<rect x="40" y="134.4" width="1120" height="212" rx="12" fill="none" stroke="#DEE0E3" stroke-width="1"/>
+<text x="58" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">流量维度</text>
+<text x="243.3" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">普通单轮问答</text>
+<text x="478.9" y="161.4" font-size="14" fill="#D46B08" font-weight="bold">多轮 Agentic 轨迹</text>
+<text x="777.2" y="161.4" font-size="14" fill="#1F2329" font-weight="bold">对推理系统的直接冲击</text>
+<text x="58" y="204.3" font-size="14" fill="#1F2329">输入与输出比</text>
+<text x="243.3" y="204.3" font-size="14" fill="#1F2329">2:1 到 5:1</text>
+<text x="478.9" y="204.3" font-size="14" fill="#D83931" font-weight="bold">＞15:1（本模拟 57.6:1）</text>
+<text x="777.2" y="204.3" font-size="14" fill="#1F2329">Prefill 算力占比暴涨，重复计算代价极高</text>
+<text x="58" y="246.3" font-size="14" fill="#1F2329">轮次间停顿</text>
+<text x="243.3" y="246.3" font-size="14" fill="#1F2329">用户阅读无固定模式</text>
+<text x="478.9" y="246.3" font-size="14" fill="#D46B08" font-weight="bold">工具调用静默 1 到 30 秒</text>
+<text x="777.2" y="246.3" font-size="14" fill="#1F2329">显存留存占槽与丢弃重算形成两难</text>
+<text x="58" y="288.3" font-size="14" fill="#1F2329">前缀演进形态</text>
+<text x="243.3" y="288.3" font-size="14" fill="#1F2329">短文本彼此独立</text>
+<text x="478.9" y="288.3" font-size="14" fill="#245BDB" font-weight="bold">6 到 30 轮单调滚雪球</text>
+<text x="777.2" y="288.3" font-size="14" fill="#1F2329">每轮仅增 1k 到 2k，历史前缀高度可复用</text>
+<text x="58" y="330.3" font-size="14" fill="#1F2329">并发到达形态</text>
+<text x="243.3" y="330.3" font-size="14" fill="#1F2329">独立随机到达</text>
+<text x="478.9" y="330.3" font-size="14" fill="#D83931" font-weight="bold">子 Agent 突发扇出共享前缀</text>
+<text x="777.2" y="330.3" font-size="14" fill="#1F2329">纯前缀亲和路由容易引发单机热点雪崩</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：sim_agent_router.py 负载画像与 Agentic 推理特征整理</text>
+</svg>

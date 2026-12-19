@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">单张图像不可跨块截断，预算余量不足须整张推迟</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">6 图问答（每图 1,225 token + 文本 512）在 max_num_batched_tokens=4096 下的三步排布</text>
+<rect x="40" y="145.8" width="14" height="14" rx="3" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5"/>
+<text x="62" y="157.8" font-size="13" fill="#646A73">文本 token</text>
+<rect x="161.9" y="145.8" width="14" height="14" rx="3" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5"/>
+<text x="183.9" y="157.8" font-size="13" fill="#646A73">整图纳入当前步</text>
+<rect x="312.3" y="145.8" width="14" height="14" rx="3" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="334.3" y="157.8" font-size="13" fill="#646A73">余量不足空置与推迟</text>
+<line x1="482.8" y1="202.8" x2="482.8" y2="294.8" stroke="#FF8800" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="482.8" y="196.8" font-size="12" fill="#D46B08" font-weight="bold" text-anchor="middle">Step 1 边界 (4096)</text>
+<line x1="780.2" y1="202.8" x2="780.2" y2="294.8" stroke="#FF8800" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="780.2" y="196.8" font-size="12" fill="#D46B08" font-weight="bold" text-anchor="middle">Step 2 边界 (8192)</text>
+<text x="171.5" y="230.8" font-size="14" fill="#1F2329" text-anchor="end">ViT 编码预算</text>
+<rect x="186.5" y="208.8" width="265.6" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="319.3" y="230.3" font-size="13" fill="#2EA121" text-anchor="middle">编码 图1+图2+图3</text>
+<rect x="483.8" y="208.8" width="265.6" height="34" rx="6" fill="#E4FAE1" stroke="#8EE085" stroke-width="1.5" data-role="span"/>
+<text x="616.6" y="230.3" font-size="13" fill="#2EA121" text-anchor="middle">编码 图4+图5+图6</text>
+<text x="171.5" y="274.8" font-size="14" fill="#1F2329" text-anchor="end">LLM Prefill 步进</text>
+<rect x="186.5" y="252.8" width="35.2" height="34" rx="6" fill="#F5F6F7" stroke="#DEE0E3" stroke-width="1.5" data-role="span"/>
+<text x="204" y="274.3" font-size="12" fill="#646A73" text-anchor="middle">文本</text>
+<rect x="223.6" y="252.8" width="180.9" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="314.1" y="274.3" font-size="13" fill="#245BDB" text-anchor="middle">图1 + 图2 (2450)</text>
+<rect x="406.5" y="252.8" width="75.3" height="34" rx="6" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1.5" stroke-dasharray="6 4" data-role="span"/>
+<rect x="483.8" y="252.8" width="271.6" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="619.6" y="274.3" font-size="13" fill="#245BDB" text-anchor="middle">图3 + 图4 + 图5 (3675)</text>
+<rect x="781.2" y="252.8" width="89.4" height="34" rx="6" fill="#E1EAFF" stroke="#82A7FC" stroke-width="1.5" data-role="span"/>
+<text x="825.9" y="274.3" font-size="13" fill="#245BDB" text-anchor="middle">图6 (1225)</text>
+<polyline points="185.5,304.8 1095.5,304.8" fill="none" stroke="#8F959E" stroke-width="1.5"/>
+<polygon points="1095.5,298.8 1105.5,304.8 1095.5,310.8" fill="#8F959E"/>
+<line x1="185.5" y1="300.8" x2="185.5" y2="304.8" stroke="#8F959E" stroke-width="1.5"/>
+<text x="185.5" y="324.8" font-size="12" fill="#646A73" text-anchor="middle">0</text>
+<line x1="482.8" y1="300.8" x2="482.8" y2="304.8" stroke="#8F959E" stroke-width="1.5"/>
+<text x="482.8" y="324.8" font-size="12" fill="#646A73" text-anchor="middle">4</text>
+<line x1="780.2" y1="300.8" x2="780.2" y2="304.8" stroke="#8F959E" stroke-width="1.5"/>
+<text x="780.2" y="324.8" font-size="12" fill="#646A73" text-anchor="middle">8</text>
+<line x1="1077.5" y1="300.8" x2="1077.5" y2="304.8" stroke="#8F959E" stroke-width="1.5"/>
+<text x="1077.5" y="324.8" font-size="12" fill="#646A73" text-anchor="middle">12</text>
+<text x="1113.5" y="309.3" font-size="12" fill="#646A73">k tok</text>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：vLLM V1 Scheduler 图像原子边界规则与 sim_vlm_budget.py 模拟</text>
+</svg>

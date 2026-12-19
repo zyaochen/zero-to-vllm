@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 524" width="1200" height="524">
+<rect x="0" y="0" width="1200" height="524" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">只看文本 token 会把 VLM 动态显存低估 5 到 46 倍</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">TP=1 并发场景下文本 KV 估算与真实动态显存总账对照（单位 GiB）</text>
+<rect x="283.7" y="130" width="12" height="12" rx="3" fill="#BBBFC4"/>
+<text x="301.7" y="141" font-size="13" fill="#646A73">仅文本估算基线</text>
+<rect x="428.1" y="130" width="12" height="12" rx="3" fill="#F54A45"/>
+<text x="446.1" y="141" font-size="13" fill="#646A73">真实动态显存总计</text>
+<text x="269.7" y="186.9" font-size="14" fill="#1F2329" text-anchor="end">长视频 120 帧 (c=8, 45.7x)</text>
+<rect x="283.7" y="160" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="160" width="16.9" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="308.5" y="174.5" font-size="13" fill="#646A73">0.75 GiB</text>
+<rect x="283.7" y="184" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="184" width="771.3" height="20" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="1063" y="198.5" font-size="13" fill="#646A73">34.3 GiB</text>
+<text x="269.7" y="250.9" font-size="14" fill="#1F2329" text-anchor="end">高清文档 OCR 2 页 (c=16, 34.6x)</text>
+<rect x="283.7" y="224" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="224" width="22.5" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="314.1" y="238.5" font-size="13" fill="#646A73">1 GiB</text>
+<rect x="283.7" y="248" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="248" width="778.7" height="20" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="1070.4" y="262.5" font-size="13" fill="#646A73">34.63 GiB</text>
+<text x="269.7" y="314.9" font-size="14" fill="#1F2329" text-anchor="end">多图对比问答 6 图 (c=16, 16.4x)</text>
+<rect x="283.7" y="288" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="288" width="45" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="336.6" y="302.5" font-size="13" fill="#646A73">2 GiB</text>
+<rect x="283.7" y="312" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="312" width="736.2" height="20" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="1027.9" y="326.5" font-size="13" fill="#646A73">32.74 GiB</text>
+<text x="269.7" y="378.9" font-size="14" fill="#1F2329" text-anchor="end">GUI Agent 4 轮 (c=16, 5.2x)</text>
+<rect x="283.7" y="352" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="352" width="105.5" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="397.1" y="366.5" font-size="13" fill="#646A73">4.69 GiB</text>
+<rect x="283.7" y="376" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="376" width="544.9" height="20" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="836.5" y="390.5" font-size="13" fill="#646A73">24.23 GiB</text>
+<text x="269.7" y="442.9" font-size="14" fill="#1F2329" text-anchor="end">Qwen4-NVFP4 OCR (c=16, 2.2x)</text>
+<rect x="283.7" y="416" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="416" width="43.9" height="20" rx="4" fill="#BBBFC4" data-role="bar"/>
+<text x="335.5" y="430.5" font-size="13" fill="#646A73">1.95 GiB</text>
+<rect x="283.7" y="440" width="876.3" height="20" rx="4" fill="#F2F3F5" data-role="track"/>
+<rect x="283.7" y="440" width="96.9" height="20" rx="4" fill="#F54A45" data-role="bar"/>
+<text x="388.6" y="454.5" font-size="13" fill="#646A73">4.31 GiB</text>
+<text x="40" y="500" font-size="12" fill="#646A73" data-role="source">来源：sim_vlm_budget.py --scenario mem 实算（Qwen3-VL-32B BF16 与 Qwen4-VL NVFP4）</text>
+</svg>

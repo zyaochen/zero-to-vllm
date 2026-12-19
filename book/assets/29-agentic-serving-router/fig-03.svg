@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 511" width="1200" height="511">
+<rect x="0" y="0" width="1200" height="511" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">llm-d EPP 融合前缀命中、队列与显存三项打分路由</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">Gateway API Inference Extension 在转发前实时汇总 KV 索引与实例负载，防热点过载</text>
+<text x="144" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">入口网关</text>
+<text x="448" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">EPP 打分器</text>
+<text x="752" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">决策与状态</text>
+<text x="1056" y="143" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">vLLM 推理池</text>
+<polyline points="252,275.5 293,275.5 293,190.5 330,190.5" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="330,184.5 340,190.5 330,196.5" fill="#8F959E"/>
+<polyline points="252,275.5 330,275.5" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="330,269.5 340,275.5 330,281.5" fill="#8F959E"/>
+<polyline points="252,275.5 293,275.5 293,360.5 330,360.5" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="330,354.5 340,360.5 330,366.5" fill="#8F959E"/>
+<polyline points="556,190.5 597,190.5 597,275.5 634,275.5" fill="none" stroke="#3370FF" stroke-width="3.5"/>
+<polygon points="634,269.5 644,275.5 634,281.5" fill="#3370FF"/>
+<polyline points="556,275.5 634,275.5" fill="none" stroke="#FF8800" stroke-width="2"/>
+<polygon points="634,269.5 644,275.5 634,281.5" fill="#FF8800"/>
+<polyline points="556,360.5 597,360.5 597,275.5 634,275.5" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="634,269.5 644,275.5 634,281.5" fill="#8F959E"/>
+<polyline points="860,275.5 901,275.5 901,233 938,233" fill="none" stroke="#34C724" stroke-width="3.5"/>
+<polygon points="938,227 948,233 938,239" fill="#34C724"/>
+<polyline points="860,275.5 901,275.5 901,318 938,318" fill="none" stroke="#8F959E" stroke-width="2" stroke-dasharray="6 4"/>
+<polygon points="938,312 948,318 938,324" fill="#8F959E"/>
+<polyline points="714.6,397 714.6,419 485.4,419 485.4,237" fill="none" stroke="#8F959E" stroke-width="2" stroke-dasharray="6 4"/>
+<polygon points="479.4,237 485.4,227 491.4,237" fill="#8F959E"/>
+<polyline points="1018.6,269.5 1018.6,419 789.4,419 789.4,407" fill="none" stroke="#8F959E" stroke-width="2" stroke-dasharray="6 4"/>
+<polygon points="783.4,407 789.4,397 795.4,407" fill="#8F959E"/>
+<rect x="40" y="243" width="208" height="65" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="node"/>
+<text x="144" y="270.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">Envoy Gateway</text>
+<text x="144" y="290.7" font-size="12" fill="#646A73" text-anchor="middle">解析 OpenAI 请求与会话</text>
+<rect x="344" y="158" width="208" height="65" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="448" y="185.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">前缀命中评分</text>
+<text x="448" y="205.7" font-size="12" fill="#646A73" text-anchor="middle">权重 0.50 查最长前缀</text>
+<rect x="344" y="243" width="208" height="65" rx="8" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="node"/>
+<text x="448" y="270.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">队列深度评分</text>
+<text x="448" y="290.7" font-size="12" fill="#646A73" text-anchor="middle">权重 0.35 + cap=2 限流</text>
+<rect x="344" y="328" width="208" height="65" rx="8" fill="#FEF1F1" stroke="#F98E8B" stroke-width="1.5" data-role="node"/>
+<text x="448" y="355.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">KV 余量评分</text>
+<text x="448" y="375.7" font-size="12" fill="#646A73" text-anchor="middle">权重 0.15 + 88% 惩罚</text>
+<rect x="648" y="243" width="208" height="65" rx="8" fill="#E4FAE1" stroke="#34C724" stroke-width="2" data-role="node"/>
+<text x="752" y="270.9" font-size="14" fill="#2EA121" font-weight="bold" text-anchor="middle">EPP Picker</text>
+<text x="752" y="290.7" font-size="12" fill="#646A73" text-anchor="middle">加权汇总选最优 Pod</text>
+<rect x="648" y="328" width="208" height="65" rx="8" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="node"/>
+<text x="752" y="355.9" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">全局 KV 索引</text>
+<text x="752" y="375.7" font-size="12" fill="#646A73" text-anchor="middle">异步订阅块驱逐事件</text>
+<rect x="952" y="200.5" width="208" height="65" rx="8" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="node"/>
+<text x="1056" y="228.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">热实例 Pod 0..k</text>
+<text x="1056" y="248.2" font-size="12" fill="#646A73" text-anchor="middle">增量 Prefill 命中 77%</text>
+<rect x="952" y="285.5" width="208" height="65" rx="8" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="node"/>
+<text x="1056" y="313.4" font-size="14" fill="#1F2329" font-weight="bold" text-anchor="middle">温实例 Pod k+1..7</text>
+<text x="1056" y="333.2" font-size="12" fill="#646A73" text-anchor="middle">队列满时承接溢出</text>
+<text x="301" y="237" font-size="12" fill="#646A73">前缀块哈希</text>
+<text x="600" y="410" font-size="12" fill="#646A73" text-anchor="middle">块分布快照</text>
+<text x="909" y="258.2" font-size="12" fill="#2EA121" font-weight="bold">亲和</text>
+<text x="909" y="300.8" font-size="12" fill="#646A73">溢流</text>
+<text x="904" y="410" font-size="12" fill="#646A73" text-anchor="middle">事件上报</text>
+<text x="40" y="487" font-size="12" fill="#646A73" data-role="source">来源：Gateway API Inference Extension 与 llm-d EPP 架构整理</text>
+</svg>

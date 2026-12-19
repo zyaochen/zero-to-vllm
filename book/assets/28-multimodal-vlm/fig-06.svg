@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">内容哈希把不同 URL 的同图映射为同一前缀块</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">vLLM V1 跨 URL 复用视觉嵌入与 LLM KV 块的五步链路</text>
+<rect x="40" y="143.2" width="179.2" height="190" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="step"/>
+<circle cx="195.2" cy="169.2" r="13" fill="#F5F6F7" stroke="#BBBFC4" stroke-width="2"/>
+<text x="195.2" y="173.7" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">1</text>
+<text x="60" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">解码像素</text>
+<text x="60" y="211.5" font-size="18" fill="#1F2329" font-weight="bold">字节</text>
+<text x="60" y="241.1" font-size="14" fill="#646A73">忽略 URL 与临时</text>
+<text x="60" y="263.1" font-size="14" fill="#646A73">签名</text>
+<text x="60" y="285.1" font-size="14" fill="#646A73">提取标准化图像张量</text>
+<rect x="275.2" y="143.2" width="179.2" height="190" rx="12" fill="#F0F4FF" stroke="#82A7FC" stroke-width="1.5" data-role="step"/>
+<circle cx="430.4" cy="169.2" r="13" fill="#E1EAFF" stroke="#3370FF" stroke-width="2"/>
+<text x="430.4" y="173.7" font-size="13" fill="#245BDB" font-weight="bold" text-anchor="middle">2</text>
+<text x="295.2" y="181.3" font-size="16" fill="#1F2329" font-weight="bold">算</text>
+<text x="295.2" y="206.3" font-size="16" fill="#1F2329" font-weight="bold">SHA-256</text>
+<text x="295.2" y="231.3" font-size="16" fill="#1F2329" font-weight="bold">哈希</text>
+<text x="295.2" y="260.1" font-size="14" fill="#646A73">MultiModalHasher</text>
+<text x="295.2" y="282.1" font-size="14" fill="#646A73">按模态与字节生成</text>
+<text x="295.2" y="304.1" font-size="14" fill="#646A73">mm_hash</text>
+<rect x="510.4" y="143.2" width="179.2" height="190" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="step"/>
+<circle cx="665.6" cy="169.2" r="13" fill="#F5F6F7" stroke="#BBBFC4" stroke-width="2"/>
+<text x="665.6" y="173.7" font-size="13" fill="#646A73" font-weight="bold" text-anchor="middle">3</text>
+<text x="530.4" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">登记占位</text>
+<text x="530.4" y="211.5" font-size="18" fill="#1F2329" font-weight="bold">区间</text>
+<text x="530.4" y="241.1" font-size="14" fill="#646A73">MultiModalFeatur</text>
+<text x="530.4" y="263.1" font-size="14" fill="#646A73">eSpec</text>
+<text x="530.4" y="285.1" font-size="14" fill="#646A73">记录起止偏移与长度</text>
+<rect x="745.6" y="143.2" width="179.2" height="190" rx="12" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="step"/>
+<circle cx="900.8" cy="169.2" r="13" fill="#E1EAFF" stroke="#3370FF" stroke-width="2"/>
+<text x="900.8" y="173.7" font-size="13" fill="#245BDB" font-weight="bold" text-anchor="middle">4</text>
+<text x="765.6" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">混入 KV</text>
+<text x="765.6" y="211.5" font-size="18" fill="#1F2329" font-weight="bold">块哈希</text>
+<text x="765.6" y="241.1" font-size="14" fill="#646A73">extra_keys 注入</text>
+<text x="765.6" y="263.1" font-size="14" fill="#646A73">mm_hash</text>
+<text x="765.6" y="285.1" font-size="14" fill="#646A73">16 token 满块链式</text>
+<text x="765.6" y="307.1" font-size="14" fill="#646A73">计算</text>
+<rect x="980.8" y="143.2" width="179.2" height="190" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="step"/>
+<circle cx="1136" cy="169.2" r="13" fill="#E4FAE1" stroke="#34C724" stroke-width="2"/>
+<text x="1136" y="173.7" font-size="13" fill="#2EA121" font-weight="bold" text-anchor="middle">5</text>
+<text x="1000.8" y="183.5" font-size="18" fill="#1F2329" font-weight="bold">跳过编码</text>
+<text x="1000.8" y="211.5" font-size="18" fill="#1F2329" font-weight="bold">与预填充</text>
+<text x="1000.8" y="241.1" font-size="14" fill="#646A73">GUI Agent 命中</text>
+<text x="1000.8" y="263.1" font-size="14" fill="#646A73">60%</text>
+<text x="1000.8" y="285.1" font-size="14" fill="#646A73">直接进入增量</text>
+<text x="1000.8" y="307.1" font-size="14" fill="#646A73">Prefill</text>
+<polyline points="225.2,238.2 259.2,238.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="259.2,232.2 269.2,238.2 259.2,244.2" fill="#8F959E"/>
+<polyline points="460.4,238.2 494.4,238.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="494.4,232.2 504.4,238.2 494.4,244.2" fill="#8F959E"/>
+<polyline points="695.6,238.2 729.6,238.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="729.6,232.2 739.6,238.2 729.6,244.2" fill="#8F959E"/>
+<polyline points="930.8,238.2 964.8,238.2" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="964.8,232.2 974.8,238.2 964.8,244.2" fill="#8F959E"/>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：vLLM MultiModalHasher 与 BlockHash 前缀缓存实现整理</text>
+</svg>

@@ -1,0 +1,16 @@
+{
+  "type": "line",
+  "title": "工具暂停超 2.2 秒宜卸载主机，超 10.6 秒宜丢弃重算",
+  "subtitle": "Qwen3-32B BF16 KV（40 GiB KV 池，PCIe 24 GiB/s）下随上下文长度变化的保活盈亏拐点",
+  "source": "来源：sim_agent_router.py --scenario pause 精确公式计算",
+  "x": {"labels": ["4k", "8k", "16k", "32k", "64k"], "title": "上下文长度 (token)"},
+  "y": {"title": "盈亏平衡暂停时长", "min": 0, "max": 14, "unit": "s"},
+  "series": [
+    {"name": "留显存 vs 丢弃重算拐点", "values": [10.33, 10.42, 10.59, 10.94, 11.64], "tone": "risk", "labels": true},
+    {"name": "留显存 vs 主机卸载拐点", "values": [2.19, 2.19, 2.19, 2.19, 2.19], "tone": "main", "labels": true}
+  ],
+  "notes": [
+    {"series": 0, "index": 4, "text": "二次注意力推高重算成本"},
+    {"series": 1, "index": 2, "text": "KV 大小约去，仅取决于池容与带宽"}
+  ]
+}

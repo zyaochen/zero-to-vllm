@@ -1,0 +1,50 @@
+{
+  "type": "compare",
+  "title": "编码器缓存与 EC 分离按图像复用率和帧长选型",
+  "subtitle": "Qwen3-VL-32B 在多图问答与长视频负载下的三种部署形态实算对比",
+  "source": "来源：sim_vlm_budget.py --scenario compare 实算（40 请求回放）",
+  "cards": [
+    {
+      "title": "同卡无编码缓存",
+      "subtitle": "EncoderCache 关闭",
+      "tone": "risk",
+      "icon": "✗",
+      "verdict": "重复编码严重",
+      "rows": [
+        ["多图缓存命中率", "0.0%"],
+        ["多图 TTFT P99", {"text": "2,129.6 ms", "tone": "risk"}],
+        ["长视频 TTFT P99", {"text": "5,672.2 ms", "tone": "risk"}],
+        ["GUI Agent P99", "676.1 ms"],
+        ["额外硬件复杂度", "无"]
+      ]
+    },
+    {
+      "title": "同卡 + EncoderCache",
+      "subtitle": "65,536 tok 缓存 (640 MiB)",
+      "tone": "good",
+      "primary": true,
+      "icon": "✓",
+      "verdict": "通用默认推荐",
+      "rows": [
+        ["多图缓存命中率", "55.8%"],
+        ["多图 TTFT P99", {"text": "470.2 ms (-78%)", "tone": "good"}],
+        ["长视频 TTFT P99", "1,810.1 ms (-68%)"],
+        ["GUI Agent P99", {"text": "157.5 ms (-77%)", "tone": "good"}],
+        ["额外硬件复杂度", "零额外节点"]
+      ]
+    },
+    {
+      "title": "EC 编码预填充分离",
+      "subtitle": "独立 ViT 节点 + 嵌入传输",
+      "tone": "contrast",
+      "verdict": "重视频高并发",
+      "rows": [
+        ["多图缓存命中率", "55.8%"],
+        ["多图 TTFT P99", "464.6 ms"],
+        ["长视频 TTFT P99", {"text": "1,599.4 ms (最优)", "tone": "good"}],
+        ["GUI Agent P99", "157.8 ms (+0.3 ms)"],
+        ["额外硬件复杂度", "需独立编码池与高速网"]
+      ]
+    }
+  ]
+}

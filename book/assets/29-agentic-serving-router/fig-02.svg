@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 568" width="1200" height="568">
+<rect x="0" y="0" width="1200" height="568" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">工具暂停超 2.2 秒宜卸载主机，超 10.6 秒宜丢弃重算</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">Qwen3-32B BF16 KV（40 GiB KV 池，PCIe 24 GiB/s）下随上下文长度变化的保活盈亏拐点</text>
+<text x="40" y="140" font-size="12" fill="#646A73">盈亏平衡暂停时长（s）</text>
+<line x1="72.4" y1="452" x2="965.2" y2="452" stroke="#C9CDD4" stroke-width="1"/>
+<text x="62.4" y="456" font-size="12" fill="#646A73" text-anchor="end">0</text>
+<line x1="72.4" y1="352" x2="965.2" y2="352" stroke="#EFF0F1" stroke-width="1"/>
+<text x="62.4" y="356" font-size="12" fill="#646A73" text-anchor="end">5</text>
+<line x1="72.4" y1="252" x2="965.2" y2="252" stroke="#EFF0F1" stroke-width="1"/>
+<text x="62.4" y="256" font-size="12" fill="#646A73" text-anchor="end">10</text>
+<line x1="72.4" y1="152" x2="965.2" y2="152" stroke="#EFF0F1" stroke-width="1"/>
+<text x="62.4" y="156" font-size="12" fill="#646A73" text-anchor="end">15</text>
+<text x="72.4" y="474" font-size="12" fill="#646A73" text-anchor="middle">4k</text>
+<text x="295.6" y="474" font-size="12" fill="#646A73" text-anchor="middle">8k</text>
+<text x="518.8" y="474" font-size="12" fill="#646A73" text-anchor="middle">16k</text>
+<text x="742" y="474" font-size="12" fill="#646A73" text-anchor="middle">32k</text>
+<text x="965.2" y="474" font-size="12" fill="#646A73" text-anchor="middle">64k</text>
+<text x="518.8" y="498" font-size="12" fill="#646A73" text-anchor="middle">上下文长度 (token)</text>
+<polyline points="72.4,245.4 295.6,243.6 518.8,240.2 742,233.2 965.2,219.2" fill="none" stroke="#F54A45" stroke-width="2.5"/>
+<circle cx="72.4" cy="245.4" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="80.4" y="235.4" font-size="12" fill="#D83931" font-weight="bold">10.33s</text>
+<circle cx="295.6" cy="243.6" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="295.6" y="231.6" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">10.42s</text>
+<circle cx="518.8" cy="240.2" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="518.8" y="228.2" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">10.59s</text>
+<circle cx="742" cy="233.2" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<text x="742" y="221.2" font-size="12" fill="#D83931" font-weight="bold" text-anchor="middle">10.94s</text>
+<circle cx="965.2" cy="219.2" r="4" fill="#FFFFFF" stroke="#F54A45" stroke-width="2" data-role="series-point"/>
+<polyline points="72.4,408.2 295.6,408.2 518.8,408.2 742,408.2 965.2,408.2" fill="none" stroke="#3370FF" stroke-width="2.5"/>
+<circle cx="72.4" cy="408.2" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="80.4" y="398.2" font-size="12" fill="#245BDB" font-weight="bold">2.19s</text>
+<circle cx="295.6" cy="408.2" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="295.6" y="396.2" font-size="12" fill="#245BDB" font-weight="bold" text-anchor="middle">2.19s</text>
+<circle cx="518.8" cy="408.2" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="518.8" y="396.2" font-size="12" fill="#245BDB" font-weight="bold" text-anchor="middle">2.19s</text>
+<circle cx="742" cy="408.2" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="742" y="396.2" font-size="12" fill="#245BDB" font-weight="bold" text-anchor="middle">2.19s</text>
+<circle cx="965.2" cy="408.2" r="4" fill="#FFFFFF" stroke="#3370FF" stroke-width="2" data-role="series-point"/>
+<text x="977.2" y="220.2" font-size="13" fill="#D83931" font-weight="bold">留显存 vs 丢弃重算拐点</text>
+<text x="977.2" y="236.2" font-size="12" fill="#D83931">11.64s</text>
+<text x="977.2" y="409.2" font-size="13" fill="#245BDB" font-weight="bold">留显存 vs 主机卸载拐点</text>
+<text x="977.2" y="425.2" font-size="12" fill="#245BDB">2.19s</text>
+<text x="957.2" y="209.2" font-size="13" fill="#D83931" font-weight="bold" text-anchor="end">二次注意力推高重算成本</text>
+<text x="518.8" y="430.2" font-size="13" fill="#245BDB" font-weight="bold" text-anchor="middle">KV 大小约去，仅取决于池容与带宽</text>
+<text x="40" y="544" font-size="12" fill="#646A73" data-role="source">来源：sim_agent_router.py --scenario pause 精确公式计算</text>
+</svg>
