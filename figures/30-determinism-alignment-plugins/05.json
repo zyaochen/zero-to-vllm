@@ -1,0 +1,13 @@
+{
+  "type": "bars",
+  "title": "V1 DBO 双微批重叠在 Decode 端存在 64–128 tok/GPU 批量拐点",
+  "subtitle": "低并发 32 tok/GPU 时拆微批反倒倒退 24.5%，跨过拐点至 256 tok/GPU 兑现 +24.8% 收益",
+  "source": "来源：sim_vllm_align_plugin.py DBO Decode 拐点模型",
+  "unit": "% 吞吐变化",
+  "rows": [
+    {"label": "32 tok/GPU（小批饿死张量核 · 关闭 DBO）", "value": -24.5, "tone": "risk"},
+    {"label": "64 tok/GPU（接近盈亏平衡）", "value": -3.5, "tone": "contrast"},
+    {"label": "128 tok/GPU（跨过拐点转正）", "value": 12.0, "tone": "main"},
+    {"label": "256 tok/GPU（大批量收益显著）", "value": 24.8, "tone": "good"}
+  ]
+}

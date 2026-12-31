@@ -1,0 +1,14 @@
+{
+  "type": "bars",
+  "title": "vLLM 并发扫描须剔除被支配点，并发 64 吞吐微涨但达标率跌至 31%",
+  "subtitle": "并发 48 吞吐与延迟双双劣于并发 32 应从 Pareto 前沿移除；Goodput 须双口径汇报",
+  "source": "来源：sim_vllm_align_plugin.py 并发扫描与 Pareto 前沿提取",
+  "unit": "tok/s",
+  "rows": [
+    {"label": "并发 8（P99 19.5ms · 100%达标）", "value": 760, "tone": "base"},
+    {"label": "并发 16（P99 26.8ms · 99%达标）", "value": 1420, "tone": "main"},
+    {"label": "并发 32（P99 38.4ms · 96%达标 ★）", "value": 2340, "tone": "good"},
+    {"label": "并发 48（P99 58.2ms · 被支配剔除）", "value": 2210, "tone": "risk"},
+    {"label": "并发 64（P99 79.0ms · 仅31%达标）", "value": 2410, "tone": "contrast"}
+  ]
+}

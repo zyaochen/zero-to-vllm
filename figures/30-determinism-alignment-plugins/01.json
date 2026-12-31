@@ -1,0 +1,35 @@
+{
+  "type": "layers",
+  "title": "vLLM V1 确定性需要同时锁住采样、编译归约与平台算子三层",
+  "subtitle": "SamplingMetadata 已按请求隔离随机源，剩余漂移来自 Split-KV、分段图编译与动态批归约",
+  "source": "来源：vLLM V1 确定性执行路径与 VLLM_BATCH_INVARIANT 架构整理",
+  "layers": [
+    {
+      "name": "第 1 层 采样隔离",
+      "tone": "good",
+      "items": [
+        "每请求独立 torch.Generator 消除全局 PRNG 串扰",
+        "temperature=0 走纯 argmax，避免伪贪心随机决胜",
+        "按请求 seed + step 派生，批内排序变动不影响抽样"
+      ]
+    },
+    {
+      "name": "第 2 层 编译与核归约",
+      "tone": "main",
+      "items": [
+        "VLLM_BATCH_INVARIANT=1 固定 RMSNorm / GEMM / Attn 归约树",
+        "限制 Split-KV 随批大小自适应切分导致的末位抖动",
+        "对拍先跑 --enforce-eager -O0，再切 FULL_AND_PIECEWISE"
+      ]
+    },
+    {
+      "name": "第 3 层 运行时环境",
+      "tone": "base",
+      "items": [
+        "CUBLAS_WORKSPACE_CONFIG 锁定矩阵库算法选择",
+        "权重修订、RoPE 缩放、四类 dtype 与 TP/DCP 切分一致",
+        "RL 同分布校验开批不变，高吞吐线上按统计稳定验收"
+      ]
+    }
+  ]
+}

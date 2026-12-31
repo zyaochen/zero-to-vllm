@@ -1,0 +1,29 @@
+{
+  "type": "flow",
+  "title": "先关编译跑 Eager 基准，再用二分搜索六步锁定 Piecewise 首发漂移层",
+  "subtitle": "把 torch.compile 分段图与自定义算子差异剥离在第一轮之外，36 层模型最多只需 6 次探针",
+  "source": "来源：VLLM-30 精度对齐流程与 sim_vllm_align_plugin.py 实测",
+  "steps": [
+    {
+      "title": "1. Eager -O0 基线",
+      "lines": ["固定同一份 input_ids", "关闭分段编译与 CUDA Graph", "建立纯数学参照 logits"],
+      "tone": "base"
+    },
+    {
+      "title": "2. 逐项开启加速",
+      "lines": ["先开 FlashInfer / FA3", "再开 FULL_AND_PIECEWISE", "最后合入量化与异步调度"],
+      "tone": "main",
+      "emph": true
+    },
+    {
+      "title": "3. 二分定位首错层",
+      "lines": ["禁用自由生成防滚雪球", "36 层最多 6 步钉死第 23 层", "切到子算子查打包与缩放"],
+      "tone": "good"
+    },
+    {
+      "title": "4. 量化两段拆解",
+      "lines": ["FP 参照 vs 量化参照（方案）", "量化参照 vs 服务核（实现）", "拉长至 32K 查 KV scale"],
+      "tone": "contrast"
+    }
+  ]
+}

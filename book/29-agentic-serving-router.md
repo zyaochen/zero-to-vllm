@@ -274,4 +274,4 @@ vllm serve Qwen/Qwen3-32B \
 
 ---
 
-[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-vllm/blob/main/colab/29-agentic-serving-router.ipynb) · 上一章：[VLLM-28｜专题｜多模态 VLM 推理：ViT 编码流水线、图像前缀哈希与显存账本](./28-multimodal-vlm.md) · [目录](./README.md)
+[在 Colab 里跑本章 CPU 练习](https://colab.research.google.com/github/zyaochen/zero-to-vllm/blob/main/colab/29-agentic-serving-router.ipynb) · 上一章：[VLLM-28｜专题｜多模态 VLM 推理：ViT 编码流水线、图像前缀哈希与显存账本](./28-multimodal-vlm.md) · [目录](./README.md) · 下一章：[VLLM-30｜前沿｜V1 确定性、精度对齐与插件扩展：批不变算子、多流 Trace 归因与多平台入口](./30-determinism-alignment-plugins.md)

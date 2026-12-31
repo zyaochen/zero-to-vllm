@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 420" width="1200" height="420">
+<rect x="0" y="0" width="1200" height="420" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="28" fill="#1F2329" font-weight="bold" data-role="title">先关编译跑 Eager 基准，再用二分搜索六步锁定 Piecewise 首发漂移层</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">把 torch.compile 分段图与自定义算子差异剥离在第一轮之外，36 层模型最多只需 6 次探针</text>
+<rect x="40" y="152" width="238" height="168" rx="12" fill="#FFFFFF" stroke="#DEE0E3" stroke-width="1.5" data-role="step"/>
+<text x="60" y="192.3" font-size="18" fill="#1F2329" font-weight="bold">1. Eager -O0</text>
+<text x="60" y="220.3" font-size="18" fill="#1F2329" font-weight="bold">基线</text>
+<text x="60" y="249.9" font-size="14" fill="#646A73">固定同一份 input_ids</text>
+<text x="60" y="271.9" font-size="14" fill="#646A73">关闭分段编译与 CUDA Graph</text>
+<text x="60" y="293.9" font-size="14" fill="#646A73">建立纯数学参照 logits</text>
+<rect x="334" y="152" width="238" height="168" rx="12" fill="#E1EAFF" stroke="#3370FF" stroke-width="2" data-role="step"/>
+<text x="354" y="192.3" font-size="18" fill="#1F2329" font-weight="bold">2. 逐项开启加速</text>
+<text x="354" y="221.9" font-size="14" fill="#646A73">先开 FlashInfer / FA3</text>
+<text x="354" y="243.9" font-size="14" fill="#646A73">再开</text>
+<text x="354" y="265.9" font-size="14" fill="#646A73">FULL_AND_PIECEWISE</text>
+<text x="354" y="287.9" font-size="14" fill="#646A73">最后合入量化与异步调度</text>
+<rect x="628" y="152" width="238" height="168" rx="12" fill="#F0FBEF" stroke="#8EE085" stroke-width="1.5" data-role="step"/>
+<text x="648" y="192.3" font-size="18" fill="#1F2329" font-weight="bold">3. 二分定位首错层</text>
+<text x="648" y="221.9" font-size="14" fill="#646A73">禁用自由生成防滚雪球</text>
+<text x="648" y="243.9" font-size="14" fill="#646A73">36 层最多 6 步钉死第 23 层</text>
+<text x="648" y="265.9" font-size="14" fill="#646A73">切到子算子查打包与缩放</text>
+<rect x="922" y="152" width="238" height="168" rx="12" fill="#FFF5EB" stroke="#FFBA6B" stroke-width="1.5" data-role="step"/>
+<text x="942" y="192.3" font-size="18" fill="#1F2329" font-weight="bold">4. 量化两段拆解</text>
+<text x="942" y="221.9" font-size="14" fill="#646A73">FP 参照 vs 量化参照（方</text>
+<text x="942" y="243.9" font-size="14" fill="#646A73">案）</text>
+<text x="942" y="265.9" font-size="14" fill="#646A73">量化参照 vs 服务核（实现）</text>
+<text x="942" y="287.9" font-size="14" fill="#646A73">拉长至 32K 查 KV scale</text>
+<polyline points="284,236 318,236" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="318,230 328,236 318,242" fill="#8F959E"/>
+<polyline points="578,236 612,236" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="612,230 622,236 612,242" fill="#8F959E"/>
+<polyline points="872,236 906,236" fill="none" stroke="#8F959E" stroke-width="2"/>
+<polygon points="906,230 916,236 906,242" fill="#8F959E"/>
+<text x="40" y="396" font-size="12" fill="#646A73" data-role="source">来源：VLLM-30 精度对齐流程与 sim_vllm_align_plugin.py 实测</text>
+</svg>

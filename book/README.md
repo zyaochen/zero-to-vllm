@@ -1,8 +1,8 @@
 # VLLM-00｜索引｜从 0 开始 vLLM：路线、章节与练习
 
-> 本目录是「从 0 开始 vLLM」系列文档的 Markdown 版，共 29 章，第 01–26 章由飞书原文转换（画板导出为图片放在 `assets/`），第 27 章起直接在本仓库增补。配套代码在仓库根目录，每章一个目录。
+> 本目录是「从 0 开始 vLLM」系列文档的 Markdown 版，共 30 章，第 01–26 章由飞书原文转换（画板导出为图片放在 `assets/`），第 27 章起直接在本仓库增补。配套代码在仓库根目录，每章一个目录。
 
-> 🎯 **这篇文档解决什么问题**：想把 vLLM 从“能 serve 起来”学到“能读懂、能改调度和 KV 管理、能扛线上流量”，应该按什么顺序读，每一章读完能交付什么，练习代码放在哪。这一页是 29 章的入口和路线图，我们先把路线摆出来，再一章章往下走。
+> 🎯 **这篇文档解决什么问题**：想把 vLLM 从“能 serve 起来”学到“能读懂、能改调度和 KV 管理、能扛线上流量”，应该按什么顺序读，每一章读完能交付什么，练习代码放在哪。这一页是 30 章的入口和路线图，我们先把路线摆出来，再一章章往下走。
 >
 > **使用方式**：先读导读和路线图，再到第 3 章按岗位挑一条主线。每读完一章，跑通对应目录的练习，再用第 5 章的验收题自测。没轮到的章节先当查阅手册。文中版本、默认值和基准数字核对于 2026 年 10 月 29 日。
 >
@@ -36,12 +36,14 @@ MODEL_PROFILE=moe TP=2 bash 01-first-server/serve.sh
 
 ### 1.1 四级路线
 
-二十六章分成四级，每一级有明确的出口能力，前一级的练习是后一级的输入。章节划分参考了 zero-to-sglang 的四段式（概念、手写 mini 引擎、真实引擎前沿、部署与贡献）[[15]](https://github.com/datawhalechina/zero-to-sglang)，但不照搬：vLLM 的核心抽象是“块”和“token 预算”，所以 L2 按块的生命周期排，从分配、命中、驱逐一路读到 kernel 怎么消费块表。手写引擎的部分换成对照 nano-vllm 和主干源码的 CPU 模拟器。
+三十章分成四级，每一级有明确的出口能力，前一级的练习是后一级的输入。章节划分参考了 zero-to-sglang 的四段式（概念、手写 mini 引擎、真实引擎前沿、部署与贡献）[[15]](https://github.com/datawhalechina/zero-to-sglang)，但不照搬：vLLM 的核心抽象是“块”和“token 预算”，所以 L2 按块的生命周期排，从分配、命中、驱逐一路读到 kernel 怎么消费块表。手写引擎的部分换成对照 nano-vllm 和主干源码的 CPU 模拟器。
+
+**跨仓单一权威源分工规约**：在 8 套 LLM 系列书稿中，`llm-atlas` 负责通用原理与全局地图，`zero-to-gpu` 负责硬件与内核级时间账，本仓库只深挖 vLLM V1 专属源码、编译栈、启动参数与实测差异，通用背景直接反向链接回权威仓。
 
 - **L1 跑起来（约一周，01 至 03）**：用 `vllm serve` 部署一个模型，跑通 OpenAI 兼容接口；自己算出 KV 能放多少 token，再和启动日志对账；交一份写清负载、并发、版本的压测报告。
 - **L2 读懂内核（三到四周，04 至 10）**：沿一条请求读完 API server、EngineCore、GPU worker 三类进程；把调度器、chunked prefill 与异步调度、BlockPool 与块表、前缀缓存与混合 KV 管理、model runner 与编译、注意力后端逐个拆开。这一级的练习大多在 CPU 上做。
 - **L3 规模化（三到四周，11 至 16）**：多卡并行、量化、投机解码、KV 卸载与连接器、PD 分离、结构化输出与多 LoRA。每章回答同一个问题：这项技术在什么负载下值得开，代价落在哪里。
-- **L4 生产与贡献（持续，17 至 29）**：调参手册、可观测与 profiling、集群路由与 RL、读源码与提 PR，两篇前沿（一个月主干复盘、DeepSeek 开源对 vLLM 的影响），四篇部署实战（DeepSeek-V4.1-Flash、Qwen3-32B、Qwen3.8-27B 与 Qwen4-35B-A3B），以及三篇专题：embedding 与 rerank、多模态 VLM 推理（ViT 流水线、图像前缀哈希与三笔显存账）、Agentic Serving 与前缀感知集群路由（Tool Pause 保活账与 llm-d EPP 调度）。这一级没有终点，章节随上游版本更新。
+- **L4 生产与贡献（持续，17 至 30）**：调参手册、可观测与 profiling、集群路由与 RL、读源码与提 PR，三篇前沿（一个月主干复盘、DeepSeek 开源对 vLLM 的影响、V1 确定性、精度对齐与零 Fork 插件扩展），四篇部署实战（DeepSeek-V4.1-Flash、Qwen3-32B、Qwen3.8-27B 与 Qwen4-35B-A3B），以及三篇专题：embedding 与 rerank、多模态 VLM 推理（ViT 流水线、图像前缀哈希与三笔显存账）、Agentic Serving 与前缀感知集群路由（Tool Pause 保活账与 llm-d EPP 调度）。这一级没有终点，章节随上游版本更新。
 
 ### 1.2 章节落在架构上的位置
 
@@ -147,8 +149,9 @@ V1 引擎把一次推理拆到三类进程里[[16]](https://docs.vllm.ai/en/late
 | [VLLM-27｜实战｜Qwen4-35B-A3B 部署：原生 NVFP4 KV 与 n-gram 主机卸载](./27-qwen4-35b-a3b-deploy.md) | 35B/3B MoE（30 GDN + 10 QSA + 20B PLE n-gram）的 GPU 权重与主机内存分账；原生 NVFP4 主 KV（144 B/head）与 FP8 Indexer（320 B/tok）把 1M 单请求压到 5.94 GiB；H100 到 B300 / DGX Spark 选卡排序；内置 MTP k=3 + IndexShare 与已知坑 | [qwen4_exp/](https://github.com/vllm-project/vllm/tree/6f7845a963/vllm/models/qwen4_exp)，[torch_utils.py](https://github.com/vllm-project/vllm/blob/6f7845a963/vllm/utils/torch_utils.py#L566)，[Qwen4-35B-A3B.yaml](https://github.com/vllm-project/vllm/blob/6f7845a963/recipes/models/Qwen/Qwen4-35B-A3B.yaml) | [[1]](https://huggingface.co/Qwen/Qwen4-35B-A3B)[[3]](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) | [27-qwen4-35b-a3b-deploy](../27-qwen4-35b-a3b-deploy) |
 | [VLLM-28｜专题｜多模态 VLM 推理：ViT 编码流水线、图像前缀哈希与显存账本](./28-multimodal-vlm.md) | ViT 编码与 LLM 主干双阶段瓶颈；动态分辨率切块与视频时序合并 token 账；ViT 激活峰值加编码缓存加 LLM KV 三笔联动账；`MultiModalHasher` 内容哈希、`EncoderCacheManager`、`--mm-encoder-tp-mode` 与 EC 分离；Chunked Prefill 图像原子边界与 SGLang 对照 | [hasher.py](https://github.com/vllm-project/vllm/blob/6f7845a963/vllm/multimodal/hasher.py)，[inputs.py](https://github.com/vllm-project/vllm/blob/6f7845a963/vllm/multimodal/inputs.py)，[encoder_cache_manager.py](https://github.com/vllm-project/vllm/blob/6f7845a963/vllm/v1/core/encoder_cache_manager.py) | [[16]](https://docs.vllm.ai/en/latest/design/arch_overview/)[[17]](https://arxiv.org/abs/2312.07104) | [28-multimodal-vlm](../28-multimodal-vlm) |
 | [VLLM-29｜专题｜Agentic Serving 与前缀感知集群路由：多轮 KV 保活、工具暂停与 llm-d 调度](./29-agentic-serving-router.md) | Agentic 高读写比与工具暂停的四个结构差异；Tool Pause 期间留显存、卸主机、丢弃重算的盈亏平衡拐点；llm-d EPP 三因子加权打分与热点击穿防护；PD 分离联动与防饥饿多级 SLO 调度；8 实例 60 会话四种路由策略实算 | [llm-d](https://github.com/llm-d/llm-d)，[scheduler.py](https://github.com/vllm-project/vllm/blob/6f7845a963/vllm/v1/core/sched/scheduler.py) | [[82]](https://vllm.ai/blog/2026-09-08-vllm-agentx)[[86]](https://vllm.ai/blog/2025-12-13-vllm-router-release)[[88]](https://github.com/llm-d/llm-d) | [29-agentic-serving-router](../29-agentic-serving-router) |
+| [VLLM-30｜前沿｜V1 确定性、精度对齐与插件扩展：批不变算子、多流 Trace 归因与多平台入口](./30-determinism-alignment-plugins.md) | `VLLM_BATCH_INVARIANT` 批不变取舍、Eager (`-O0`) 与 Piecewise 二分定位、量化两段拆解、Pareto 前沿与三流区间并集 Trace、DBO 拐点与 DCP 全局 LSE 合并、四组 `entry_points` 与 OOT 算子 FakeTensor 红线 | [plugins/__init__.py](https://github.com/vllm-project/vllm/blob/6f7845a963/vllm/plugins/__init__.py)，[profiler/](https://github.com/vllm-project/vllm/tree/6f7845a963/vllm/profiler/) | [[92]](https://vllm.ai/blog/2025-11-10-bitwise-consistent-train-inference)[[93]](https://docs.vllm.ai/en/latest/design/plugin_system/)[[51]](https://vllm.ai/blog/2026-08-07-decode-context-parallelism) | [30-determinism-alignment-plugins](../30-determinism-alignment-plugins) |
 
-> 🔑 **本章要点**：四级共二十九章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 EngineCore 与 worker”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 十三章交付“能对线上问题做根因、掌控多模态与 Agentic 集群路由并向上游提 PR”。
+> 🔑 **本章要点**：四级共三十章。L1 三章交付“能跑、能算、能测”，L2 七章交付“能读懂和修改 EngineCore 与 worker”，L3 六章交付“能为一个模型设计多卡部署方案”，L4 十四章交付“能对线上问题做根因、掌控多模态与 Agentic 集群路由、完成 V1 精度对齐与零 Fork 插件扩展并向上游提 PR”。
 
 ## 第 3 章：三条读法
 
@@ -495,3 +498,4 @@ zero-to-vllm/
 - [VLLM-27｜实战｜Qwen4-35B-A3B 部署：原生 NVFP4 KV 与 n-gram 主机卸载](./27-qwen4-35b-a3b-deploy.md)
 - [VLLM-28｜专题｜多模态 VLM 推理：ViT 编码流水线、图像前缀哈希与显存账本](./28-multimodal-vlm.md)
 - [VLLM-29｜专题｜Agentic Serving 与前缀感知集群路由：多轮 KV 保活、工具暂停与 llm-d 调度](./29-agentic-serving-router.md)
+- [VLLM-30｜前沿｜V1 确定性、精度对齐与插件扩展：批不变算子、多流 Trace 归因与多平台入口](./30-determinism-alignment-plugins.md)
