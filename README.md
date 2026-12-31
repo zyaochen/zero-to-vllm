@@ -62,8 +62,9 @@
 | `27-qwen4-35b-a3b-deploy/` | VLLM-27 Qwen4-35B-A3B 部署实战 | 30 GDN + 10 QSA + 20B n-gram 主机卸载 + 原生 NVFP4 主 KV 与 FP8 Indexer 账本、选卡排序、MTP k=3、启动与压测脚本 |
 | `28-multimodal-vlm/` | VLLM-28 多模态 VLM 推理 | 动态分辨率切块、ViT 激活加编码缓存加 LLM KV 三项账本、像素内容哈希 LRU 与 Chunked Prefill 流水线模拟、EC 分离对照 |
 | `29-agentic-serving-router/` | VLLM-29 Agentic Serving 与前缀感知集群路由 | Tool Pause KV 保活三段盈亏平衡、8 实例集群 60 条多轮 Agent 会话四种路由对比、子 Agent 扇出风暴与多级 SLO 防饥饿调度 |
+| `30-determinism-alignment-plugins/` | VLLM-30 V1 确定性、精度对齐与插件扩展 | Split-KV 归约漂移、Eager vs Piecewise 二分定位、量化两段拆解、Pareto 与三流区间并集 Trace、DBO 拐点、DCP LSE 合并与插件 FakeTensor 校验 |
 
-29 章已全部发布，每个目录的 README 里都写了运行环境、用法和期望输出。
+30 章已全部发布，每个目录的 README 里都写了运行环境、用法和期望输出。
 
 ## 安装依赖
 

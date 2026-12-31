@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Source Han Sans SC&quot;, Helvetica, Arial, sans-serif" viewBox="0 0 1200 459" width="1200" height="459">
+<rect x="0" y="0" width="1200" height="459" rx="16" fill="#FAFBFD" stroke="#DEE0E3" stroke-width="1" data-role="frame"/>
+<text x="40" y="58" font-size="27" fill="#1F2329" font-weight="bold" data-role="title">vLLM 零 Fork 扩展靠四组 entry_points 与 FakeTensor 编译安全守卫</text>
+<text x="40" y="92" font-size="14" fill="#646A73" data-role="subtitle">外部包通过安装元数据注入平台、模型、IO 与观测插件；自定义算子须补齐 FakeTensor 与流透传</text>
+<rect x="40" y="128" width="357.3" height="267" rx="12" fill="#F0F4FF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<rect x="52" y="127" width="333.3" height="3" rx="1.5" fill="#3370FF" data-role="colorline"/>
+<text x="60" y="168.5" font-size="20" fill="#245BDB" font-weight="bold" data-role="card-title">平台与通用插件发现</text>
+<text x="60" y="191.6" font-size="13" fill="#646A73">platform_plugins · general_plugins</text>
+<line x1="60" y1="213" x2="377.3" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<circle cx="64" cy="240" r="3" fill="#646A73"/>
+<text x="84" y="244.9" font-size="14" fill="#1F2329" data-role="card-body">按硬件探测与优先级选唯一 Platform</text>
+<circle cx="64" cy="268" r="3" fill="#646A73"/>
+<text x="84" y="272.9" font-size="14" fill="#1F2329" data-role="card-body">VLLM_PLUGINS 白名单门控避免误导入</text>
+<circle cx="64" cy="296" r="3" fill="#646A73"/>
+<text x="84" y="300.9" font-size="14" fill="#1F2329" data-role="card-body">须 pip install -e . 生成 dist-info</text>
+<circle cx="64" cy="324" r="3" fill="#646A73"/>
+<text x="84" y="328.9" font-size="14" fill="#1F2329" data-role="card-body">不污染主干，无需维护长期 Fork</text>
+<rect x="421.3" y="128" width="357.3" height="267" rx="12" fill="#F0FBEF" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<text x="441.3" y="168.5" font-size="20" fill="#2EA121" font-weight="bold" data-role="card-title">IO 与观测扩展入口</text>
+<text x="441.3" y="191.6" font-size="13" fill="#646A73">io_processor · stat_logger</text>
+<line x1="441.3" y1="213" x2="758.7" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<circle cx="445.3" cy="240" r="3" fill="#646A73"/>
+<text x="465.3" y="244.9" font-size="14" fill="#1F2329" data-role="card-body">io_processor 定制多模态与结构化前后</text>
+<text x="465.3" y="266.9" font-size="14" fill="#1F2329" data-role="card-body">处理</text>
+<circle cx="445.3" cy="290" r="3" fill="#646A73"/>
+<text x="465.3" y="294.9" font-size="14" fill="#1F2329" data-role="card-body">stat_logger 对接企业 Prometheus /</text>
+<text x="465.3" y="316.9" font-size="14" fill="#1F2329" data-role="card-body">Trace</text>
+<circle cx="445.3" cy="340" r="3" fill="#646A73"/>
+<text x="465.3" y="344.9" font-size="14" fill="#1F2329" data-role="card-body">与 EngineCore 解耦，独立版本演进</text>
+<circle cx="445.3" cy="368" r="3" fill="#646A73"/>
+<text x="465.3" y="372.9" font-size="14" fill="#1F2329" data-role="card-body">按需启用，零未选中组件开销</text>
+<rect x="802.7" y="128" width="357.3" height="267" rx="12" fill="#FFF5EB" stroke="#C9CDD4" stroke-width="1.5" data-role="card"/>
+<text x="822.7" y="168.5" font-size="20" fill="#D46B08" font-weight="bold" data-role="card-title">OOT CustomOp 编译红线</text>
+<text x="822.7" y="191.6" font-size="13" fill="#646A73">register_oot + register_fake</text>
+<line x1="822.7" y1="213" x2="1140" y2="213" stroke="#EFF0F1" stroke-width="1"/>
+<circle cx="826.7" cy="240" r="3" fill="#646A73"/>
+<text x="846.7" y="244.9" font-size="14" fill="#1F2329" data-role="card-body">必须实现 FakeTensor 推导防 graph break</text>
+<circle cx="826.7" cy="268" r="3" fill="#646A73"/>
+<text x="846.7" y="272.9" font-size="14" fill="#1F2329" data-role="card-body">严禁硬编码 stream 0，须透传当前</text>
+<text x="846.7" y="294.9" font-size="14" fill="#1F2329" data-role="card-body">CUDA 流</text>
+<circle cx="826.7" cy="318" r="3" fill="#646A73"/>
+<text x="846.7" y="322.9" font-size="14" fill="#1F2329" data-role="card-body">否则 FULL_AND_PIECEWISE 与图回放</text>
+<text x="846.7" y="344.9" font-size="14" fill="#1F2329" data-role="card-body">即炸</text>
+<circle cx="826.7" cy="368" r="3" fill="#646A73"/>
+<text x="846.7" y="372.9" font-size="14" fill="#1F2329" data-role="card-body">入口用符号形状断言早拦截越界</text>
+<text x="40" y="435" font-size="12" fill="#646A73" data-role="source">来源：vLLM Plugin System 与 torch.library / CustomOp 架构整理</text>
+</svg>

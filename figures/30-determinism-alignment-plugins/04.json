@@ -1,0 +1,13 @@
+{
+  "type": "bars",
+  "title": "计算、NCCL 与 KV Connector 三流并发时，原始累加虚增到 159.3%",
+  "subtitle": "140 μs 窗口内三流真实并集忙碌仅 137 μs（97.9%），直接求和会把 86 μs 重叠重复计费",
+  "source": "来源：sim_vllm_align_plugin.py 三流区间并集归因实测",
+  "unit": "μs",
+  "rows": [
+    {"label": "墙钟观测窗口 Window（100.0%）", "value": 140.0, "tone": "base"},
+    {"label": "三流原始累加 Raw Sum（159.3% 误报）", "value": 223.0, "tone": "risk"},
+    {"label": "闭区间并集真实忙碌 Union（97.9%）", "value": 137.0, "tone": "good"},
+    {"label": "跨流并发隐藏重叠 Overlap", "value": 86.0, "tone": "main"}
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "type": "compare",
+  "title": "vLLM 零 Fork 扩展靠四组 entry_points 与 FakeTensor 编译安全守卫",
+  "subtitle": "外部包通过安装元数据注入平台、模型、IO 与观测插件；自定义算子须补齐 FakeTensor 与流透传",
+  "source": "来源：vLLM Plugin System 与 torch.library / CustomOp 架构整理",
+  "cards": [
+    {
+      "title": "平台与通用插件发现",
+      "subtitle": "platform_plugins · general_plugins",
+      "tone": "main",
+      "emph": true,
+      "points": [
+        "按硬件探测与优先级选唯一 Platform",
+        "VLLM_PLUGINS 白名单门控避免误导入",
+        "须 pip install -e . 生成 dist-info",
+        "不污染主干，无需维护长期 Fork"
+      ]
+    },
+    {
+      "title": "IO 与观测扩展入口",
+      "subtitle": "io_processor · stat_logger",
+      "tone": "good",
+      "points": [
+        "io_processor 定制多模态与结构化前后处理",
+        "stat_logger 对接企业 Prometheus / Trace",
+        "与 EngineCore 解耦，独立版本演进",
+        "按需启用，零未选中组件开销"
+      ]
+    },
+    {
+      "title": "OOT CustomOp 编译红线",
+      "subtitle": "register_oot + register_fake",
+      "tone": "contrast",
+      "points": [
+        "必须实现 FakeTensor 推导防 graph break",
+        "严禁硬编码 stream 0，须透传当前 CUDA 流",
+        "否则 FULL_AND_PIECEWISE 与图回放即炸",
+        "入口用符号形状断言早拦截越界"
+      ]
+    }
+  ]
+}
